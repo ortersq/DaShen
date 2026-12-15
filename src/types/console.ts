@@ -90,3 +90,64 @@ export interface AuthStatus {
   authConfigured: boolean;
   hasEnvPassword: boolean;
 }
+
+export interface DetailedTradeFill {
+  leaderAddress: string;
+  leaderName: string;
+  coin: string;
+  isXyz: boolean;
+  side: 'B' | 'A';
+  sideLabel: '买入' | '卖出';
+  dir: string;
+  action: '开多' | '平多' | '开空' | '平空' | '其他';
+  px: number;
+  sz: number;
+  notional: number;
+  time: number;
+  timeStr: string;
+  relativeTime: string;
+  startPosition: number;
+  endPosition: number;
+  closedPnl: number;
+  hasPnl: boolean;
+  fee: number;
+  feeToken: string;
+  feeRateBps: number;
+  crossed: boolean; // true = Taker, false = Maker
+  oid: number;
+  tid: number | string;
+  hash: string;
+  twapId: number | null;
+  explorerUrl: string;
+}
+
+export interface LeaderTradesSummary {
+  leaderAddress: string;
+  leaderName: string;
+  totalTrades: number;
+  totalVolume: number;
+  totalClosedPnl: number;
+  winTrades: number;
+  lossTrades: number;
+  breakevenTrades: number;
+  closingTrades: number;
+  winRate: number; // 0-100 percentage
+  totalFees: number;
+  takerCount: number;
+  makerCount: number;
+  takerRatio: number; // 0-100 percentage
+  topCoins: { coin: string; count: number; volume: number; pnl: number }[];
+  firstTradeTime: number | null;
+  lastTradeTime: number | null;
+}
+
+export interface DetailedTradesResponse {
+  ok: boolean;
+  days: number;
+  cachedAt: number;
+  cachedAtStr: string;
+  summaryAll: LeaderTradesSummary;
+  summaries: Record<string, LeaderTradesSummary>;
+  trades: DetailedTradeFill[];
+  error?: string;
+}

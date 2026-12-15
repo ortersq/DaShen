@@ -27,6 +27,11 @@ import {
   type FillEvent,
   type LedgerUpdateEvent,
 } from '../engine/copyLogic';
+import type {
+  DetailedTradeFill,
+  DetailedTradesResponse,
+  LeaderTradesSummary,
+} from '../types/console';
 
 export type KeyMode = 'unconfigured' | 'readonly' | 'full';
 
@@ -207,6 +212,11 @@ export class HyperliquidCopyEngine {
   private isFlushing = false;
   private isPolling = false;
   private started = false;
+  private detailedTradesCache: {
+    timestamp: number;
+    days: number;
+    data: DetailedTradesResponse;
+  } | null = null;
 
   private getStateFilePath(): string {
     return path.resolve(process.cwd(), this.dryRun ? 'copy_state_dry.json' : 'copy_state_live.json');
@@ -1648,4 +1658,230 @@ export class HyperliquidCopyEngine {
       logs: [...this.recentLogs],
     };
   }
+
+  private formatDateTimeTz8(d: Date): string {
+    return d.toLocaleString('zh-CN', {
+      timeZone: 'Asia/Shanghai',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+      hour12: false,
+    });
+  }
+
+  private formatRelativeTime(ts: number, now: number): string {
+    const diffSec = Math.floor((now - ts) / 1000);
+    if (diffSec < 60) return `${Math.max(1, diffSec)}秒前`;
+    const diffMin = Math.floor(diffSec / 60);
+    if (diffMin < 60) return `${diffMin}分钟前`;
+    const diffHour = Math.floor(diffMin / 60);
+    if (diffHour < 24) return `${diffHour}小时前`;
+    const diffDay = Math.floor(diffHour / 24);
+    return `${diffDay}天前`;
+  }
+
+  public async getLeaderDetailedTrades(
+    days: number = 30,
+    force: boolean = false
+  ): Promise<DetailedTradesResponse> {
+    const now = Date.now();
+    if (
+      !force &&
+      this.detailedTradesCache &&
+      this.detailedTradesCache.days === days &&
+      now - this.detailedTradesCache.timestamp < 60_000
+    ) {
+      return this.detailedTradesCache.data;
+    }
+
+    const startTime = now - days * 24 * 3600 * 1000;
+    const leadersToFetch = [
+      { address: L15_ADDR, name: LEADERS[L15_ADDR]?.name ?? '15_加密全Taker常青树' },
+      { address: L7_ADDR, name: LEADERS[L7_ADDR]?.name ?? '7_美股7连胜蜕变猎手' },
+    ];
+
+    const allTrades: DetailedTradeFill[] = [];
+    const summaries: Record<string, LeaderTradesSummary> = {};
+
+    await Promise.all(
+      leadersToFetch.map(async (leader) => {
+        try {
+          const rawFills = (await this.infoClient.userFillsByTime({
+            user: leader.address,
+            startTime,
+            aggregateByTime: false,
+          })) as any[];
+
+          const leaderTrades: DetailedTradeFill[] = (rawFills || []).map((f) => {
+            const px = Number(f.px ?? 0);
+            const sz = Number(f.sz ?? 0);
+            const notional = Number((px * sz).toFixed(2));
+            const closedPnl = Number(Number(f.closedPnl ?? 0).toFixed(4));
+            const fee = Number(Number(f.fee ?? 0).toFixed(4));
+            const feeToken = String(f.feeToken || 'USDC');
+            const feeRateBps = notional > 0 ? Number(((fee / notional) * 10000).toFixed(2)) : 0;
+            const startPosition = Number(Number(f.startPosition ?? 0).toFixed(4));
+            const side = f.side === 'B' ? 'B' : 'A';
+            const endPosition = Number((startPosition + (side === 'B' ? sz : -sz)).toFixed(4));
+            const crossed = Boolean(f.crossed);
+            const rawDir = String(f.dir || '');
+            let action: '开多' | '平多' | '开空' | '平空' | '其他' = '其他';
+            const sideLabel: '买入' | '卖出' = side === 'B' ? '买入' : '卖出';
+
+            if (rawDir.includes('Open Long')) action = '开多';
+            else if (rawDir.includes('Close Long')) action = '平多';
+            else if (rawDir.includes('Open Short')) action = '开空';
+            else if (rawDir.includes('Close Short')) action = '平空';
+            else if (side === 'B') action = startPosition >= 0 ? '开多' : '平空';
+            else if (side === 'A') action = startPosition <= 0 ? '开空' : '平多';
+
+            const fillTime = Number(f.time ?? now);
+            const hash = String(f.hash ?? '');
+
+            return {
+              leaderAddress: leader.address,
+              leaderName: leader.name,
+              coin: String(f.coin ?? ''),
+              isXyz: String(f.coin ?? '').includes(':'),
+              side,
+              sideLabel,
+              dir: rawDir || action,
+              action,
+              px,
+              sz,
+              notional,
+              time: fillTime,
+              timeStr: this.formatDateTimeTz8(new Date(fillTime)),
+              relativeTime: this.formatRelativeTime(fillTime, now),
+              startPosition,
+              endPosition,
+              closedPnl,
+              hasPnl: Math.abs(closedPnl) > 0.0001,
+              fee,
+              feeToken,
+              feeRateBps,
+              crossed,
+              oid: Number(f.oid ?? 0),
+              tid: f.tid ?? '',
+              hash,
+              twapId: f.twapId ?? null,
+              explorerUrl: hash ? `https://app.hyperliquid.xyz/explorer/tx/${hash}` : '',
+            };
+          });
+
+          leaderTrades.sort((a, b) => b.time - a.time);
+          allTrades.push(...leaderTrades);
+
+          summaries[leader.address] = this.calculateTradesSummary(
+            leader.address,
+            leader.name,
+            leaderTrades
+          );
+        } catch (err) {
+          console.error(`Failed to fetch 30d fills for leader ${leader.name}:`, err);
+          summaries[leader.address] = this.calculateTradesSummary(
+            leader.address,
+            leader.name,
+            []
+          );
+        }
+      })
+    );
+
+    allTrades.sort((a, b) => b.time - a.time);
+
+    const summaryAll = this.calculateTradesSummary(
+      'all',
+      '全部大神汇总',
+      allTrades
+    );
+
+    const result: DetailedTradesResponse = {
+      ok: true,
+      days,
+      cachedAt: now,
+      cachedAtStr: this.formatDateTimeTz8(new Date(now)),
+      summaryAll,
+      summaries,
+      trades: allTrades,
+    };
+
+    this.detailedTradesCache = {
+      timestamp: now,
+      days,
+      data: result,
+    };
+
+    return result;
+  }
+
+  private calculateTradesSummary(
+    address: string,
+    name: string,
+    trades: DetailedTradeFill[]
+  ): LeaderTradesSummary {
+    const totalTrades = trades.length;
+    const totalVolume = Number(trades.reduce((sum, t) => sum + t.notional, 0).toFixed(2));
+    const totalClosedPnl = Number(trades.reduce((sum, t) => sum + t.closedPnl, 0).toFixed(2));
+    const winTrades = trades.filter((t) => t.closedPnl > 0.0001).length;
+    const lossTrades = trades.filter((t) => t.closedPnl < -0.0001).length;
+    const breakevenTrades = trades.filter(
+      (t) =>
+        (t.dir.toLowerCase().includes('close') || t.action.startsWith('平')) &&
+        Math.abs(t.closedPnl) <= 0.0001
+    ).length;
+    const closingTrades = winTrades + lossTrades + breakevenTrades;
+    const winRate =
+      winTrades + lossTrades > 0
+        ? Number(((winTrades / (winTrades + lossTrades)) * 100).toFixed(1))
+        : 0;
+    const totalFees = Number(trades.reduce((sum, t) => sum + t.fee, 0).toFixed(2));
+    const takerCount = trades.filter((t) => t.crossed).length;
+    const makerCount = trades.filter((t) => !t.crossed).length;
+    const takerRatio =
+      totalTrades > 0 ? Number(((takerCount / totalTrades) * 100).toFixed(1)) : 0;
+
+    const coinMap = new Map<string, { count: number; volume: number; pnl: number }>();
+    for (const t of trades) {
+      const cur = coinMap.get(t.coin) ?? { count: 0, volume: 0, pnl: 0 };
+      cur.count += 1;
+      cur.volume += t.notional;
+      cur.pnl += t.closedPnl;
+      coinMap.set(t.coin, cur);
+    }
+
+    const topCoins = Array.from(coinMap.entries())
+      .map(([coin, data]) => ({
+        coin,
+        count: data.count,
+        volume: Number(data.volume.toFixed(2)),
+        pnl: Number(data.pnl.toFixed(2)),
+      }))
+      .sort((a, b) => b.volume - a.volume)
+      .slice(0, 8);
+
+    return {
+      leaderAddress: address,
+      leaderName: name,
+      totalTrades,
+      totalVolume,
+      totalClosedPnl,
+      winTrades,
+      lossTrades,
+      breakevenTrades,
+      closingTrades,
+      winRate,
+      totalFees,
+      takerCount,
+      makerCount,
+      takerRatio,
+      topCoins,
+      firstTradeTime: trades[trades.length - 1]?.time ?? null,
+      lastTradeTime: trades[0]?.time ?? null,
+    };
+  }
 }
+

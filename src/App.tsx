@@ -1,13 +1,14 @@
 import { useCallback, useEffect, useState } from 'react';
 import { RefreshCw } from 'lucide-react';
 import { AuthGate } from './components/AuthGate';
+import { LeaderHistoryView } from './components/LeaderHistoryView';
 import { LeadersDetailView } from './components/LeadersDetailView';
 import { LogsView } from './components/LogsView';
 import { OverviewView } from './components/OverviewView';
 import { WalletConfigModal } from './components/WalletConfigModal';
 import type { AuthStatus, ConsoleStatus } from './types/console';
 
-type ActiveTab = 'overview' | 'leaders' | 'logs';
+type ActiveTab = 'overview' | 'leaders' | 'history' | 'logs';
 
 export default function App() {
   const [authStatus, setAuthStatus] = useState<AuthStatus | null>(null);
@@ -147,6 +148,7 @@ export default function App() {
   const navItems: { id: ActiveTab; label: string }[] = [
     { id: 'overview', label: '总览控制台' },
     { id: 'leaders', label: '大神实时仓位' },
+    { id: 'history', label: '大神30天操作日志' },
     { id: 'logs', label: '运行日志' },
   ];
 
@@ -199,7 +201,7 @@ export default function App() {
         {/* Mobile navigation row */}
         <nav
           aria-label="移动端导航"
-          className="md:hidden border-t border-white/8 px-3 py-2 grid grid-cols-3 gap-1.5"
+          className="md:hidden border-t border-white/8 px-3 py-2 grid grid-cols-4 gap-1.5"
         >
           {navItems.map((item) => (
             <button
@@ -256,6 +258,8 @@ export default function App() {
           />
         ) : activeTab === 'leaders' ? (
           <LeadersDetailView leaders={status.leaders} />
+        ) : activeTab === 'history' ? (
+          <LeaderHistoryView token={token} />
         ) : (
           <LogsView logs={status.logs} status={status} />
         )}

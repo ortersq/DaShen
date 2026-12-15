@@ -139,6 +139,20 @@ async function main() {
     }
   });
 
+  app.get('/api/leader_trades', requireAuth, async (req, res) => {
+    try {
+      const days = Math.min(60, Math.max(1, Number(req.query.days ?? 30)));
+      const force = req.query.force === 'true' || req.query.force === '1';
+      const data = await engine.getLeaderDetailedTrades(days, force);
+      res.json(data);
+    } catch (e) {
+      res.status(500).json({
+        ok: false,
+        error: e instanceof Error ? e.message : '获取大神操作日志失败',
+      });
+    }
+  });
+
   // Download standalone Python v6.3 script if user wants it
   app.get('/api/download/python-bot', requireAuth, (_req, res) => {
     const pyPath = path.resolve(process.cwd(), 'python', 'hl_copy_bot.py');
