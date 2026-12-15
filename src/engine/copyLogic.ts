@@ -298,6 +298,41 @@ export function roundHlPrice(rawPx: number, szDecimals = 2): number {
   return Math.round(sig * factor) / factor;
 }
 
+export function buildLeaderFillKey(leader: string, tid: string | number): string {
+  return `${leader.toLowerCase()}::${String(tid)}`;
+}
+
+export function restPollStartTime(previousPollMs: number, nowMs: number, overlapMs = 120000): number {
+  if (!Number.isFinite(previousPollMs) || previousPollMs <= 0 || nowMs < previousPollMs) {
+    return nowMs;
+  }
+  return Math.max(0, previousPollMs - overlapMs);
+}
+
+export function calculateFilledSizeFromOrderStatus(
+  requestedSz: number,
+  lifecycle: string,
+  originalSz?: string | number | null,
+  remainingSz?: string | number | null
+): number | null {
+  if (!Number.isFinite(requestedSz) || requestedSz < 0) return null;
+  if (lifecycle === 'open' || lifecycle === 'triggered') return null;
+  if (lifecycle === 'filled') return requestedSz;
+
+  const original = Number(originalSz ?? requestedSz);
+  const remaining = Number(remainingSz);
+  if (
+    !Number.isFinite(original) ||
+    !Number.isFinite(remaining) ||
+    original < 0 ||
+    remaining < 0 ||
+    remaining > original + 1e-8
+  ) {
+    return null;
+  }
+  return Math.max(0, Math.min(requestedSz, original - remaining));
+}
+
 export function shouldAdvanceRestPoll(pollOutcomes: boolean[]): boolean {
   return pollOutcomes.length > 0 && pollOutcomes.every(Boolean);
 }
