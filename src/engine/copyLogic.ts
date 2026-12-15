@@ -319,6 +319,14 @@ export function calculateFilledSizeFromOrderStatus(
   if (lifecycle === 'open' || lifecycle === 'triggered') return null;
   if (lifecycle === 'filled') return requestedSz;
 
+  const terminalCancel =
+    lifecycle === 'canceled' ||
+    lifecycle === 'rejected' ||
+    lifecycle === 'internalCancel' ||
+    lifecycle.endsWith('Canceled') ||
+    lifecycle.endsWith('Rejected');
+  if (!terminalCancel) return null;
+
   const original = Number(originalSz ?? requestedSz);
   const remaining = Number(remainingSz);
   if (
