@@ -2153,6 +2153,8 @@ export class HyperliquidCopyEngine {
         if (this.state.globalManualPause) reason = this.state.globalPauseReason || '全局手动暂停';
         else if (this.state.manualPaused[addr]) reason = '手动暂停';
         else if (this.state.onlyReduce[addr]) reason = '收尾仅平不开';
+        else if (!this.restBackfillHealthy) reason = 'REST 成交补单待确认';
+        else if (!this.accountSnapshotComplete) reason = '账户风险快照不完整';
         else reason = this.leaderPauseReason[addr] || '风控触发';
       }
       return {
