@@ -101,6 +101,7 @@ interface PersistedInFlightOrder {
   isIncreasingRisk: boolean;
   fillTids: string[];
   createdAt: number;
+  emergency?: boolean;
 }
 
 interface PersistedBotState {
@@ -223,6 +224,8 @@ export class HyperliquidCopyEngine {
   private restPollTimer: NodeJS.Timeout | null = null;
   private cleanupTimer: NodeJS.Timeout | null = null;
   private isFlushing = false;
+  private statePersistenceFault = false;
+  private accountSnapshotComplete = false;
   private isPolling = false;
   private emergencyClosing = false;
   private pendingRetryAfter = new Map<string, number>();
@@ -385,14 +388,16 @@ export class HyperliquidCopyEngine {
   }
 
   private saveState(): boolean {
-    if (this.getKeyMode() === 'unconfigured') return;
+    if (this.getKeyMode() === 'unconfigured') return false;
     const stateFile = this.getStateFilePath();
     try {
       const tmp = `${stateFile}.tmp`;
       fs.writeFileSync(tmp, JSON.stringify(this.state, null, 2), 'utf-8');
       fs.renameSync(tmp, stateFile);
+      this.statePersistenceFault = false;
       return true;
     } catch (e) {
+      this.statePersistenceFault = true;
       this.logMsg(`状态文件写入失败，已阻止依赖该状态的新订单: ${e instanceof Error ? e.message : String(e)}`);
       return false;
     }
@@ -479,6 +484,7 @@ export class HyperliquidCopyEngine {
       this.exchangeClient = null;
       this.accountAbstractionMode = '未配置';
       this.autoModeDesc = '未配置主钱包地址（只读监控公开大神，不展示虚假账户数据）';
+      this.accountSnapshotComplete = false;
       this.accountSnapshot = {
         configured: false,
         equity: null,
@@ -713,6 +719,7 @@ export class HyperliquidCopyEngine {
     let xyzMsAv = 0;
     let hasXyzInMain = false;
     let perpOk = false;
+    let allPerpOk = true;
     const posList: PositionSnapshot[] = [];
     const seenCoins = new Set<string>();
 
@@ -721,7 +728,10 @@ export class HyperliquidCopyEngine {
         const st = await this.infoClient.clearinghouseState(
           dex ? { user: this.masterAddress, dex } : { user: this.masterAddress }
         );
-        if (!st) continue;
+        if (!st) {
+          allPerpOk = false;
+          continue;
+        }
         perpOk = true;
         const msAv = Number(st.marginSummary?.accountValue ?? 0);
         const apList = st.assetPositions ?? [];
@@ -757,7 +767,7 @@ export class HyperliquidCopyEngine {
           });
         }
       } catch {
-        // ignore single dex query error
+        allPerpOk = false;
       }
     }
 
@@ -802,6 +812,15 @@ export class HyperliquidCopyEngine {
       }
     }
 
+    if (!spotOk || !allPerpOk || !perpOk) {
+      this.accountSnapshotComplete = false;
+      this.logMsg('[账户快照不完整] 现货或任一合约市场查询失败，暂停新增风险订单');
+      return {
+        equity: this.accountSnapshot.equity ?? 0,
+        notional: this.accountSnapshot.notional ?? 0,
+      };
+    }
+
     const eq = eqRt > 0 ? eqRt : portEq;
     if (debugLog) {
       this.logMsg(
@@ -812,6 +831,7 @@ export class HyperliquidCopyEngine {
     }
 
     const effLev = eq > 0 ? totalNtl / eq : 0;
+    this.accountSnapshotComplete = Number.isFinite(eq) && eq > 0;
     this.accountSnapshot = {
       configured: true,
       equity: Number(eq.toFixed(2)),
@@ -978,7 +998,7 @@ export class HyperliquidCopyEngine {
     if (!tid) return;
     if (Number(fill.time ?? 0) < this.minSessionIngestMs) return;
     const fillKey = `${leader}::${tid}`;
-    if (fillKey in this.state.processedTids) return;
+    if (fillKey in this.state.processedTids || tid in this.state.processedTids) return; // legacy state-file compatibility
     if (this.seenTids.has(fillKey)) return;
 
     const coin = fill.coin ?? '';
@@ -996,7 +1016,7 @@ export class HyperliquidCopyEngine {
     const nowMs = Date.now();
     for (const f of fills) {
       const tid = String(f.tid ?? '');
-      if (tid) this.state.processedTids[\`\${leader}::\${tid}\`] = nowMs;
+      if (tid) this.state.processedTids[`${leader}::${tid}`] = nowMs;
     }
   }
 
@@ -1068,6 +1088,9 @@ export class HyperliquidCopyEngine {
       this.state.openTimestamps.push(Date.now() / 1000);
     }
 
+    for (const tid of intent.fillTids) {
+      if (tid) this.state.processedTids[`${intent.leader}::${tid}`] = Date.now();
+    }
     delete this.state.inFlightOrders[key];
   }
 
@@ -1084,21 +1107,24 @@ export class HyperliquidCopyEngine {
         continue;
       }
 
-      this.applyInFlightOrder(intent, filledSz);
+      if (intent.emergency) {
+        delete this.state.inFlightOrders[`emergency::${intent.coin}`];
+        this.logMsg(`[紧急订单恢复] ${intent.coin} CLOID=${intent.cloid} 已核实成交 ${filledSz}/${intent.requestedSz}`);
+      } else {
+        this.applyInFlightOrder(intent, filledSz);
+        this.logMsg(`[订单恢复] ${intent.coin} CLOID=${intent.cloid} 已核实成交 ${filledSz}/${intent.requestedSz}`);
+      }
       for (const tid of intent.fillTids) {
         this.state.processedTids[`${intent.leader}::${tid}`] = Date.now();
       }
       this.saveState();
-      this.logMsg(`[订单恢复] ${intent.coin} CLOID=${intent.cloid} 已核实成交 ${filledSz}/${intent.requestedSz}`);
     }
 
     if (unresolved || Object.keys(this.state.inFlightOrders).length > 0) {
       this.state.globalManualPause = true;
-      this.state.globalPauseReason = '存在结果未确认的订单，必须先核实链上状态';
-      this.saveState();
-    } else if (this.state.globalPauseReason === '存在结果未确认的订单，必须先核实链上状态') {
-      this.state.globalManualPause = false;
-      this.state.globalPauseReason = '';
+      if (!this.state.globalPauseReason.startsWith('紧急全平')) {
+        this.state.globalPauseReason = '存在结果未确认的订单，必须先核实链上状态';
+      }
       this.saveState();
     }
   }
@@ -1225,7 +1251,7 @@ export class HyperliquidCopyEngine {
   }
 
   private async flushBatchBuffer(): Promise<void> {
-    if (this.emergencyClosing || this.isFlushing || this.fillBuffer.size === 0 || !this.masterAddress) return;
+    if (this.statePersistenceFault || this.emergencyClosing || this.isFlushing || this.fillBuffer.size === 0 || !this.masterAddress) return;
     this.isFlushing = true;
 
     const batches = Array.from(this.fillBuffer.entries());
@@ -1347,9 +1373,10 @@ export class HyperliquidCopyEngine {
               };
               this.state.pendingDelta[leader][coin] = Number(targetDelta.toFixed(8));
               this.state.inFlightOrders[key] = intent;
-              this.markFillsProcessed(leader, fills);
               if (!this.saveState()) {
                 delete this.state.inFlightOrders[key];
+                const deferred = this.fillBuffer.get(key) ?? [];
+                this.fillBuffer.set(key, [...fills, ...deferred]);
                 this.state.globalManualPause = true;
                 this.state.globalPauseReason = '无法持久化平仓订单意图，已停止交易';
                 continue;
@@ -1368,6 +1395,7 @@ export class HyperliquidCopyEngine {
                 this.saveState();
                 stateDirty = false;
                 if (filled > 0) didTrade = true;
+                else this.pendingRetryAfter.set(key, Date.now() + 5000);
               }
               continue;
             }
@@ -1410,6 +1438,11 @@ export class HyperliquidCopyEngine {
             if (snapAgeSec > 3) {
               await this.refreshMySnapshot(false);
               batchAddedNtl = 0;
+            }
+            if (!this.accountSnapshotComplete) {
+              const deferred = this.fillBuffer.get(key) ?? [];
+              this.fillBuffer.set(key, [...fills, ...deferred]);
+              continue;
             }
             const myEq = this.accountSnapshot.equity ?? 0;
             const myNtl = this.accountSnapshot.notional ?? 0;
@@ -1467,9 +1500,10 @@ export class HyperliquidCopyEngine {
           };
           this.state.pendingDelta[leader][coin] = Number(newPend.toFixed(8));
           this.state.inFlightOrders[key] = intent;
-          this.markFillsProcessed(leader, fills);
           if (!this.saveState()) {
             delete this.state.inFlightOrders[key];
+            const deferred = this.fillBuffer.get(key) ?? [];
+            this.fillBuffer.set(key, [...fills, ...deferred]);
             this.state.globalManualPause = true;
             this.state.globalPauseReason = '无法持久化订单意图，已停止交易';
             continue;
@@ -1493,6 +1527,7 @@ export class HyperliquidCopyEngine {
           this.saveState();
           stateDirty = false;
           if (filledSz > 0) didTrade = true;
+          else this.pendingRetryAfter.set(key, Date.now() + 5000);
         } catch (e) {
           this.logMsg(`处理 [${coin}] 批次异常: ${e instanceof Error ? e.message : String(e)}`);
         }
@@ -1505,7 +1540,7 @@ export class HyperliquidCopyEngine {
   }
 
   private async retryPendingDeltas(): Promise<void> {
-    if (this.emergencyClosing || this.isFlushing || !this.masterAddress || this.getKeyMode() !== 'full') return;
+    if (this.statePersistenceFault || this.emergencyClosing || this.isFlushing || !this.masterAddress || this.getKeyMode() !== 'full') return;
 
     const candidates: Array<{ leader: string; coin: string; delta: number }> = [];
     for (const leader of Object.keys(LEADERS)) {
@@ -1517,6 +1552,7 @@ export class HyperliquidCopyEngine {
 
     this.isFlushing = true;
     let didTrade = false;
+    let retryAddedNotional = 0;
     try {
       for (const item of candidates) {
         const key = `${item.leader}::${item.coin}`;
@@ -1552,11 +1588,12 @@ export class HyperliquidCopyEngine {
         if (isIncreasingRisk) {
           const snapAgeSec = (Date.now() - this.accountSnapshot.updatedTs) / 1000;
           if (snapAgeSec > 3) await this.refreshMySnapshot(false);
+          if (!this.accountSnapshotComplete) continue;
           const myEq = this.accountSnapshot.equity ?? 0;
           const myNtl = this.accountSnapshot.notional ?? 0;
           const notional = execSz * refPx;
           if (myEq <= 0 || notional > myEq * ENGINE_CONSTANTS.MAX_SINGLE_ORDER_MULT) continue;
-          if ((myNtl + notional) / myEq > ENGINE_CONSTANTS.MAX_ACCOUNT_LEVERAGE) continue;
+          if ((myNtl + retryAddedNotional + notional) / myEq > ENGINE_CONSTANTS.MAX_ACCOUNT_LEVERAGE) continue;
 
           const nowS = Date.now() / 1000;
           this.state.openTimestamps = this.state.openTimestamps.filter((t) => nowS - t <= 3600);
@@ -1602,7 +1639,10 @@ export class HyperliquidCopyEngine {
         }
 
         this.applyInFlightOrder(intent, filled);
-        if (filled > 0) didTrade = true;
+        if (filled > 0) {
+          didTrade = true;
+          if (isIncreasingRisk) retryAddedNotional += filled * refPx;
+        }
         this.saveState();
         if (filled === 0) this.pendingRetryAfter.set(key, Date.now() + 5000);
       }
@@ -1641,6 +1681,7 @@ export class HyperliquidCopyEngine {
       }
       if (shouldAdvanceRestPoll(outcomes)) {
         this.state.lastRestPoll = nowMs;
+        this.saveState();
       }
     } finally {
       this.isPolling = false;
@@ -1683,6 +1724,12 @@ export class HyperliquidCopyEngine {
 
   private reconcileOnStartup(): void {
     if (this.dryRun || this.getKeyMode() === 'unconfigured') return;
+    if (!this.accountSnapshotComplete) {
+      this.state.globalManualPause = true;
+      this.state.globalPauseReason = '启动账户快照不完整，无法安全对账';
+      this.saveState();
+      return;
+    }
     const onchainMap = new Map<string, number>();
     for (const p of this.accountSnapshot.positions) {
       onchainMap.set(p.coin, p.szi);
@@ -1698,8 +1745,7 @@ export class HyperliquidCopyEngine {
       const vSum = Object.keys(LEADERS).reduce(
         (acc, a) =>
           acc +
-          (this.state.virtualPos[a]?.[c] ?? 0) +
-          (this.state.pendingDelta[a]?.[c] ?? 0),
+          (this.state.virtualPos[a]?.[c] ?? 0),
         0
       );
       const oc = onchainMap.get(c) ?? 0;
@@ -1730,6 +1776,10 @@ export class HyperliquidCopyEngine {
   }
 
   public toggleGlobalPause(): void {
+    if (this.statePersistenceFault) {
+      this.logMsg('[保护] 状态文件写入异常，禁止解除全局暂停');
+      return;
+    }
     if (this.state.globalManualPause && Object.keys(this.state.inFlightOrders).length > 0) {
       this.logMsg('[保护] 存在未确认订单，禁止解除全局暂停；请先核实交易所订单状态');
       return;
@@ -1749,23 +1799,50 @@ export class HyperliquidCopyEngine {
     );
   }
 
-  public async emergencyCloseAll(): Promise<void> {
-    if (!this.masterAddress) {
-      throw new Error('未配置主钱包地址，无法执行全平操作');
+  private async getAccountPositionsStrict(): Promise<Map<string, { szi: number; entryPx: number }>> {
+    const positions = new Map<string, { szi: number; entryPx: number }>();
+    const dexResults = await Promise.all(
+      this.getPerpDexs().map(async (dex) => {
+        const state = await this.infoClient.clearinghouseState(
+          dex ? { user: this.masterAddress, dex } : { user: this.masterAddress }
+        );
+        if (!state) throw new Error(`无法获取 ${dex || '主合约'}账户持仓`);
+        return state;
+      })
+    );
+
+    for (const dexState of dexResults) {
+      for (const item of dexState.assetPositions ?? []) {
+        const coin = item.position?.coin;
+        if (!coin) continue;
+        const szi = Number(item.position.szi ?? 0);
+        const entryPx = Number(item.position.entryPx ?? 0);
+        if (!Number.isFinite(szi) || !Number.isFinite(entryPx)) {
+          throw new Error(`账户持仓数据异常: ${coin}`);
+        }
+        if (Math.abs(szi) < 1e-10) positions.delete(coin);
+        else positions.set(coin, { szi, entryPx });
+      }
     }
+    return positions;
+  }
+
+  public async emergencyCloseAll(): Promise<void> {
+    if (!this.masterAddress) throw new Error('未配置主钱包地址，无法执行全平操作');
     if (this.emergencyClosing) throw new Error('紧急全平正在执行，请勿重复触发');
+    if (this.statePersistenceFault) throw new Error('状态文件异常，无法安全持久化紧急订单');
 
     this.emergencyClosing = true;
     this.state.globalManualPause = true;
     this.state.globalPauseReason = '紧急全平执行中';
-    this.saveState();
+    if (!this.saveState()) {
+      this.emergencyClosing = false;
+      throw new Error('无法持久化紧急全平暂停状态，未发送订单');
+    }
     this.logMsg('[紧急] 手动触发一键全平所有仓位');
 
     try {
-      // Stop new batches and let any already-running batch finish before flattening.
-      while (this.isFlushing) {
-        await new Promise((resolve) => setTimeout(resolve, 50));
-      }
+      while (this.isFlushing) await new Promise<void>((resolve) => setTimeout(resolve, 50));
       this.fillBuffer.clear();
 
       if (this.dryRun) {
@@ -1781,30 +1858,66 @@ export class HyperliquidCopyEngine {
         return;
       }
 
-      await this.refreshMySnapshot(false);
-      const positions = [...this.accountSnapshot.positions];
-      for (const p of positions) {
-        if (Math.abs(p.szi) < 1e-9) continue;
-        const isBuy = p.szi < 0;
-        const cloid = `0x${randomBytes(16).toString('hex')}`;
+      const initialPositions = await this.getAccountPositionsStrict();
+      for (const [coin, position] of initialPositions.entries()) {
+        if (Math.abs(position.szi) < 1e-9) continue;
+        const { sz, supported } = this.floorSizeChecked(coin, Math.abs(position.szi));
+        if (!supported || sz <= 0) throw new Error(`无法获取 ${coin} 精度，紧急平仓停止且保持暂停`);
+
+        const key = `emergency::${coin}`;
+        const intent: PersistedInFlightOrder = {
+          leader: L15_ADDR,
+          coin,
+          cloid: `0x${randomBytes(16).toString('hex')}`,
+          isBuy: position.szi < 0,
+          requestedSz: sz,
+          baseVirtual: position.szi,
+          targetDelta: -position.szi,
+          refPx: position.entryPx,
+          allowReduceClose: true,
+          isIncreasingRisk: false,
+          fillTids: [],
+          createdAt: Date.now(),
+          emergency: true,
+        };
+        this.state.inFlightOrders[key] = intent;
+        if (!this.saveState()) {
+          delete this.state.inFlightOrders[key];
+          throw new Error(`无法持久化 ${coin} 紧急平仓订单意图，未发送该订单`);
+        }
+
         const filled = await this.executeTrade(
-          p.coin, isBuy, Math.abs(p.szi), p.entryPx, true, cloid
+          coin, intent.isBuy, sz, position.entryPx, true, intent.cloid
         );
         if (filled === null) {
-          this.logMsg(`[紧急] ${p.coin} 平仓结果未确认，停止后续自动重试`);
-        } else if (filled + 1e-8 < Math.abs(p.szi)) {
-          this.logMsg(`[紧急] ${p.coin} 部分成交 ${filled}/${Math.abs(p.szi)}，保留账本并等待复核`);
+          this.state.globalPauseReason = `紧急全平订单结果未知: ${coin}`;
+          this.saveState();
+          throw new Error(`${coin} 平仓回执未知，已保留订单意图并停止后续执行`);
         }
+
+        delete this.state.inFlightOrders[key];
+        if (filled + 1e-8 < sz) {
+          this.logMsg(`[紧急] ${coin} 部分成交 ${filled}/${sz}，将在链上复核后决定是否继续`);
+        }
+        if (!this.saveState()) throw new Error(`${coin} 平仓回执已取得，但账本写入失败；系统保持暂停`);
       }
 
-      await this.refreshMySnapshot(false);
-      const residual = this.accountSnapshot.positions.filter((p) => Math.abs(p.szi) > 1e-8);
-      if (residual.length > 0 || Object.keys(this.state.inFlightOrders).length > 0) {
+      const residual = await this.getAccountPositionsStrict();
+      if (residual.size > 0) {
+        const details = Array.from(residual.entries())
+          .map(([coin, position]) => `${coin}=${position.szi}`)
+          .join(', ');
         this.state.globalManualPause = true;
-        this.state.globalPauseReason = '紧急全平未完全确认：仍有残余仓位或未确认订单';
+        this.state.globalPauseReason = '紧急全平未完全确认：仍有残余链上仓位';
         this.saveState();
-        const details = residual.map((p) => `${p.coin}=${p.szi}`).join(', ');
-        throw new Error(`未能确认全部平仓，剩余仓位: ${details || '存在未确认订单'}；账本已保留，系统保持暂停`);
+        throw new Error(`未能确认全部平仓，剩余仓位: ${details}；系统保持暂停`);
+      }
+
+      if (Object.keys(this.state.inFlightOrders).length > 0) {
+        this.state.globalManualPause = true;
+        this.state.globalPauseReason = '紧急全平仍存在未确认订单';
+        this.saveState();
+        throw new Error('仍存在未确认订单，不能清空虚拟账本');
       }
 
       for (const a of Object.keys(LEADERS)) {
@@ -1813,8 +1926,8 @@ export class HyperliquidCopyEngine {
       }
       this.state.globalManualPause = true;
       this.state.globalPauseReason = '紧急全平已确认，等待人工复核后再恢复跟单';
-      this.saveState();
-      this.logMsg('[紧急] 链上仓位已确认归零；虚拟账本已清空，系统保持全局暂停');
+      if (!this.saveState()) throw new Error('链上仓位已归零，但账本落盘失败；系统保持暂停');
+      this.logMsg('[紧急] 所有合约市场链上仓位已确认归零；虚拟账本已清空，系统保持全局暂停');
     } finally {
       this.emergencyClosing = false;
     }
