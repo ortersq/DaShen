@@ -383,11 +383,10 @@ export class HyperliquidCopyEngine {
     }
 
     // Restore the durable fill inbox before websocket and REST ingestion resumes.
-    this.fillBuffer = new Map(
-      Object.entries(this.state.pendingFills ?? {}).map(([key, fills]) => [
-        key,
-        Array.isArray(fills) ? fills : [],
-      ])
+    this.fillBuffer = new Map<string, FillEvent[]>(
+      Object.entries(this.state.pendingFills ?? {}).map(
+        ([key, fills]): [string, FillEvent[]] => [key, Array.isArray(fills) ? fills : []]
+      )
     );
     for (const [key, fills] of this.fillBuffer.entries()) {
       const [leader] = key.split('::');
