@@ -779,6 +779,14 @@ def flush_batch_buffer():
 
 def validate_and_init_clients():
     global info, exchange, MASTER_ADDRESS, AGENT_PRIVATE_KEY
+    if not DRY_RUN:
+        print(
+            "安全保护：Python 独立版尚未实现与 Node 引擎同等级的持久订单意图、"
+            "未知回执恢复、完整紧急平仓和链上账本对账；为避免实盘资金风险，"
+            "当前版本拒绝 DRY_RUN=false。请使用经过独立验证的主引擎版本。"
+        )
+        sys.exit(2)
+
     MASTER_ADDRESS = MASTER_ADDRESS.strip()
     AGENT_PRIVATE_KEY = AGENT_PRIVATE_KEY.strip()
     if not MASTER_ADDRESS.startswith("0x") or len(MASTER_ADDRESS) != 42:
