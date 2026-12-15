@@ -5,10 +5,13 @@ import {
   L7_ADDR,
   aggregateBatchFills,
   buildBarkNotifyUrl,
+  buildLeaderFillKey,
+  calculateFilledSizeFromOrderStatus,
   compute24hNetInflow,
   computeSafeLeaderRatio,
   determineAutoWeights,
   floorSize,
+  restPollStartTime,
   roundHlPrice,
   shouldAdvanceRestPoll,
   sortFillsChronologically,
@@ -161,25 +164,23 @@ test('floorSize and roundHlPrice follow Hyperliquid precision rules', () => {
 });
 
 
-test('calculateFilledSizeFromOrderStatus is conservative for IOC order states', async () => {
-  const { calculateFilledSizeFromOrderStatus } = await import('./copyLogic');
+test('calculateFilledSizeFromOrderStatus is conservative for IOC order states', () => {
   assert.equal(calculateFilledSizeFromOrderStatus(1, 'filled', '1', '0'), 1);
   assert.equal(calculateFilledSizeFromOrderStatus(1, 'canceled', '1', '0.4'), 0.6);
   assert.equal(calculateFilledSizeFromOrderStatus(1, 'canceled', '1', '1'), 0);
   assert.equal(calculateFilledSizeFromOrderStatus(1, 'open', '1', '0.4'), null);
   assert.equal(calculateFilledSizeFromOrderStatus(1, 'canceled', '1', 'bad'), null);
+  assert.equal(calculateFilledSizeFromOrderStatus(1, 'unknownFutureState', '1', '0.4'), null);
 });
 
-test('restPollStartTime resumes old durable cursors after outages longer than 15 minutes', async () => {
-  const { restPollStartTime } = await import('./copyLogic');
+test('restPollStartTime resumes old durable cursors after outages longer than 15 minutes', () => {
   const now = 10_000_000;
   const previous = now - 4 * 60 * 60 * 1000;
   assert.equal(restPollStartTime(previous, now), previous - 120000);
   assert.equal(restPollStartTime(0, now), now);
 });
 
-test('buildLeaderFillKey scopes TIDs to each leader', async () => {
-  const { buildLeaderFillKey } = await import('./copyLogic');
+test('buildLeaderFillKey scopes TIDs to each leader', () => {
   assert.notEqual(buildLeaderFillKey(L15_ADDR, 123), buildLeaderFillKey(L7_ADDR, 123));
   assert.equal(buildLeaderFillKey(L15_ADDR, 123), `${L15_ADDR}::123`);
 });
