@@ -70,6 +70,10 @@ export interface ConsoleStatus {
   autoModeDesc: string;
   globalPause: boolean;
   globalPauseReason: string;
+  restBackfillHealthy: boolean;
+  accountSnapshotComplete: boolean;
+  pendingFillCount: number;
+  inFlightOrderCount: number;
   maxLeverage: number;
   opens1h: number;
   maxOpens1h: number;
