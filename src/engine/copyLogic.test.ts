@@ -1,9 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  A_ADDR,
   B_ADDR,
   C_ADDR,
+  E_ADDR,
+  ENGINE_CONSTANTS,
   L15_ADDR,
   aggregateBatchFills,
   buildBarkNotifyUrl,
@@ -12,6 +13,7 @@ import {
   computeSafeLeaderRatio,
   determineAutoWeights,
   floorSize,
+  getWithdrawalMilestoneState,
   isTradablePerpCoin,
   makeFillDedupKey,
   planFullCloseOnLeaderFlat,
@@ -21,63 +23,65 @@ import {
   sortFillsChronologically,
 } from './copyLogic';
 
-test('determineAutoWeights implements 3-tier hysteresis for Pure Crypto Trio (A/B/C)', () => {
+test('determineAutoWeights implements 3-tier hysteresis for Alpha Trio (40% B + 40% E + 20% C) and FOLLOW_XYZ=true', () => {
+  assert.equal(ENGINE_CONSTANTS.FOLLOW_XYZ, true);
+
   const emptyState = {
-    virtualPos: { [A_ADDR]: {}, [B_ADDR]: {}, [C_ADDR]: {} },
-    pendingDelta: { [A_ADDR]: {}, [B_ADDR]: {}, [C_ADDR]: {} },
+    virtualPos: { [B_ADDR]: {}, [E_ADDR]: {}, [C_ADDR]: {} },
+    pendingDelta: { [B_ADDR]: {}, [E_ADDR]: {}, [C_ADDR]: {} },
     prevTier: 1,
-    prevOnlyReduce: { [A_ADDR]: false, [B_ADDR]: false, [C_ADDR]: false },
+    prevOnlyReduce: { [B_ADDR]: false, [E_ADDR]: false, [C_ADDR]: false },
   };
 
   // Below $50 with no virtualPos -> all 0
   const low = determineAutoWeights(32, emptyState);
-  assert.equal(low.liveWeights[A_ADDR], 0);
   assert.equal(low.liveWeights[B_ADDR], 0);
+  assert.equal(low.liveWeights[E_ADDR], 0);
   assert.equal(low.liveWeights[C_ADDR], 0);
 
-  // $50 ~ $549 -> Tier 1 (100% A)
+  // $50 ~ $549 -> Tier 1 (100% B anchor)
   const tier1 = determineAutoWeights(300, emptyState);
   assert.equal(tier1.tier, 1);
-  assert.equal(tier1.liveWeights[A_ADDR], 1.0);
-  assert.equal(tier1.liveWeights[B_ADDR], 0);
+  assert.equal(tier1.liveWeights[B_ADDR], 1.0);
+  assert.equal(tier1.liveWeights[E_ADDR], 0);
   assert.equal(tier1.liveWeights[C_ADDR], 0);
 
-  // $550 ~ $849 -> Tier 2 (55% A + 45% B)
+  // $550 ~ $849 -> Tier 2 (50% B + 50% E)
   const tier2 = determineAutoWeights(600, emptyState);
   assert.equal(tier2.tier, 2);
-  assert.equal(tier2.liveWeights[A_ADDR], 0.55);
-  assert.equal(tier2.liveWeights[B_ADDR], 0.45);
+  assert.equal(tier2.liveWeights[B_ADDR], 0.5);
+  assert.equal(tier2.liveWeights[E_ADDR], 0.5);
   assert.equal(tier2.liveWeights[C_ADDR], 0);
 
-  // >= $850 -> Tier 3 (35% A + 35% B + 30% C)
-  const tier3 = determineAutoWeights(1000, emptyState);
+  // >= $850 (e.g. $1,500) -> Tier 3 (40% B + 40% E + 20% C)
+  const tier3 = determineAutoWeights(1500, emptyState);
   assert.equal(tier3.tier, 3);
-  assert.equal(tier3.liveWeights[A_ADDR], 0.35);
-  assert.equal(tier3.liveWeights[B_ADDR], 0.35);
-  assert.equal(tier3.liveWeights[C_ADDR], 0.3);
+  assert.equal(tier3.liveWeights[B_ADDR], 0.4);
+  assert.equal(tier3.liveWeights[E_ADDR], 0.4);
+  assert.equal(tier3.liveWeights[C_ADDR], 0.2);
 
   // Hysteresis: staying in Tier 3 at $760 (>= EXIT_TRI_EQUITY 750)
   const stayTier3 = determineAutoWeights(760, { ...emptyState, prevTier: 3 });
   assert.equal(stayTier3.tier, 3);
-  assert.equal(stayTier3.liveWeights[C_ADDR], 0.3);
+  assert.equal(stayTier3.liveWeights[C_ADDR], 0.2);
 
   // Dropping below $750 from Tier 3 with virtualPos on C -> Tier 2 + C onlyReduce
   const dropToTier2WithPos = determineAutoWeights(740, {
-    virtualPos: { [A_ADDR]: {}, [B_ADDR]: {}, [C_ADDR]: { BTC: 0.01 } },
-    pendingDelta: { [A_ADDR]: {}, [B_ADDR]: {}, [C_ADDR]: {} },
+    virtualPos: { [B_ADDR]: {}, [E_ADDR]: {}, [C_ADDR]: { BTC: 0.01 } },
+    pendingDelta: { [B_ADDR]: {}, [E_ADDR]: {}, [C_ADDR]: {} },
     prevTier: 3,
-    prevOnlyReduce: { [A_ADDR]: false, [B_ADDR]: false, [C_ADDR]: false },
+    prevOnlyReduce: { [B_ADDR]: false, [E_ADDR]: false, [C_ADDR]: false },
   });
   assert.equal(dropToTier2WithPos.tier, 2);
   assert.equal(dropToTier2WithPos.onlyReduce[C_ADDR], true);
-  assert.equal(dropToTier2WithPos.liveWeights[C_ADDR], 0.3);
+  assert.equal(dropToTier2WithPos.liveWeights[C_ADDR], 0.2);
 
   // Dropping below $750 with ONLY pendingDelta (no virtualPos) on C -> C clears pendingDelta without onlyReduce lock
   const dropToTier2DustOnly = determineAutoWeights(740, {
-    virtualPos: { [A_ADDR]: {}, [B_ADDR]: {}, [C_ADDR]: {} },
-    pendingDelta: { [A_ADDR]: {}, [B_ADDR]: {}, [C_ADDR]: { BTC: 0.0001 } },
+    virtualPos: { [B_ADDR]: {}, [E_ADDR]: {}, [C_ADDR]: {} },
+    pendingDelta: { [B_ADDR]: {}, [E_ADDR]: {}, [C_ADDR]: { BTC: 0.0001 } },
     prevTier: 3,
-    prevOnlyReduce: { [A_ADDR]: false, [B_ADDR]: false, [C_ADDR]: false },
+    prevOnlyReduce: { [B_ADDR]: false, [E_ADDR]: false, [C_ADDR]: false },
   });
   assert.equal(dropToTier2DustOnly.tier, 2);
   assert.equal(dropToTier2DustOnly.onlyReduce[C_ADDR], false);
@@ -89,13 +93,27 @@ test('determineAutoWeights implements 3-tier hysteresis for Pure Crypto Trio (A/
   assert.equal(stayTier2.tier, 2);
 });
 
-test('computeSafeLeaderRatio caps denominator drop at initEquity / 1.5', () => {
-  const ratioNormal = computeSafeLeaderRatio(1000, 0.35, 140000, 126898);
-  assert.ok(Math.abs(ratioNormal - 350 / 140000) < 1e-12);
+test('getWithdrawalMilestoneState tracks 1500U -> 2200U ($500 out) -> 3000U ($1000 out) stages', () => {
+  assert.equal(getWithdrawalMilestoneState(null).stage, 'unconfigured');
+  assert.equal(getWithdrawalMilestoneState(1500).stage, 'building');
+  assert.equal(getWithdrawalMilestoneState(1500).recommendedWithdrawUsd, 0);
 
-  // Leader withdraws heavily down to $40k -> floored at 126898 / 1.5 = 84598.666...
-  const ratioFloored = computeSafeLeaderRatio(1000, 0.35, 40000, 126898);
-  assert.ok(Math.abs(ratioFloored - 350 / (126898 / 1.5)) < 1e-12);
+  const s1 = getWithdrawalMilestoneState(2200);
+  assert.equal(s1.stage, 'stage1_ready');
+  assert.equal(s1.recommendedWithdrawUsd, 500);
+
+  const s2 = getWithdrawalMilestoneState(3000);
+  assert.equal(s2.stage, 'stage2_ready');
+  assert.equal(s2.recommendedWithdrawUsd, 1000);
+});
+
+test('computeSafeLeaderRatio caps denominator drop at initEquity / 1.5', () => {
+  const ratioNormal = computeSafeLeaderRatio(1500, 0.4, 836678, 836678);
+  assert.ok(Math.abs(ratioNormal - 600 / 836678) < 1e-12);
+
+  // Leader withdraws heavily down to $40k -> floored at 122137 / 1.5
+  const ratioFloored = computeSafeLeaderRatio(1500, 0.2, 40000, 122137);
+  assert.ok(Math.abs(ratioFloored - 300 / (122137 / 1.5)) < 1e-12);
 });
 
 test('compute24hNetInflow tracks deposits, withdrawals, and external transfers', () => {
@@ -215,7 +233,7 @@ test('aggregateBatchFills handles Liquidation / ADL non-standard dir labels via 
 });
 
 test('makeFillDedupKey isolates identical tids across different leaders and isTradablePerpCoin filters spot/xyz', () => {
-  assert.notEqual(makeFillDedupKey(A_ADDR, 12345), makeFillDedupKey(B_ADDR, 12345));
+  assert.notEqual(makeFillDedupKey(E_ADDR, 12345), makeFillDedupKey(B_ADDR, 12345));
   assert.equal(isTradablePerpCoin('BTC', false), true);
   assert.equal(isTradablePerpCoin('HYPE/USDC', false), false);
   assert.equal(isTradablePerpCoin('@107', true), false);

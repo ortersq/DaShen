@@ -1,5 +1,6 @@
 import { useState } from 'react';
 import { Bell, KeyRound, Pause, Play, ShieldAlert } from 'lucide-react';
+import { STRATEGY_PROFILE, getWithdrawalMilestoneState } from '../engine/copyLogic';
 import type { ConsoleStatus } from '../types/console';
 import { fmtSignedUsd, fmtUsd } from '../utils/format';
 
@@ -81,7 +82,7 @@ export function OverviewView({
               未配置主钱包地址与 API 私钥 · 个人账户保持空状态
             </h2>
             <p className="text-xs text-slate-300 max-w-3xl leading-relaxed">
-              当前不展示任何虚假持仓、模拟净值或伪造交易日志。下方三位纯加密铁三角大神（A_2312 均衡底仓、B_7f1e 宏观偏空与 C_15 震荡常青）已直连 Hyperliquid 主网实时拉取真实链上净值与持仓；若需查询您的真实账户或启动演习/实盘跟单，请点击右侧按钮连接主地址。
+              当前不展示任何虚假持仓、模拟净值或伪造交易日志。下方【高胜率阿尔法铁三角】三位大神（B_7f1e 宏观空头对冲 40%、E_7 美股指数爆发核 40% 与 C_15 震荡常青减震器 20%）已直连 Hyperliquid 主网实时拉取真实链上净值与持仓；若需查询您的真实账户或启动演习/实盘跟单，请点击右侧按钮连接主地址。
             </p>
           </div>
           <div className="flex items-center gap-3 shrink-0">
@@ -363,6 +364,93 @@ export function OverviewView({
           );
         })}
       </section>
+
+      {/* 1,500 U Strategy Profile & Withdrawal Discipline Tracker */}
+      {(() => {
+        const milestone = getWithdrawalMilestoneState(account.configured ? account.equity : null);
+        return (
+          <section className="bg-[#101622] border border-white/10 rounded-xl p-5 space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <h3 className="text-sm font-semibold text-white">{STRATEGY_PROFILE.TITLE}</h3>
+                  <span className="px-2 py-0.5 rounded text-[11px] font-medium bg-emerald-500/10 text-emerald-400 border border-emerald-500/20">
+                    40% B + 40% E + 20% C
+                  </span>
+                  {!status.followXyz && (
+                    <span className="px-2 py-0.5 rounded text-[11px] font-medium bg-amber-500/15 text-amber-300 border border-amber-500/30">
+                      提示：当前未开启 XYZ 美股合约，建议在设置中开启以同步 E_7 标的
+                    </span>
+                  )}
+                </div>
+                <p className="text-xs text-slate-400 mt-1">
+                  1,500 U 起配（$600 B + $600 E + $300 C）· 3 秒聚合直通率 {STRATEGY_PROFILE.FILL_PASS_RATE_PCT}% · 历史扣费年化 +{STRATEGY_PROFILE.ANNUAL_RETURN_PCT}% · 最大月回撤 {STRATEGY_PROFILE.MAX_MONTHLY_DRAWDOWN_PCT}% · 月胜率 {STRATEGY_PROFILE.MONTHLY_WIN_RATE_PCT}%
+                </p>
+              </div>
+              <div className="text-xs font-mono tabular-nums text-slate-300">
+                {milestone.stage === 'stage1_ready' && (
+                  <span className="text-amber-300 font-semibold">建议出金 ${milestone.recommendedWithdrawUsd}</span>
+                )}
+                {milestone.stage === 'stage2_ready' && (
+                  <span className="text-emerald-400 font-semibold">达标全回本：建议出金 ${milestone.recommendedWithdrawUsd}</span>
+                )}
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-3 text-xs">
+              <div className="rounded-lg bg-[#090d14] border border-white/8 p-3">
+                <div className="text-slate-400">第 1 步 · 演习验证与上线</div>
+                <div className="text-slate-200 font-medium mt-1">
+                  1,500 U 入金统一账户，先 DRY_RUN 观察 24~48h 后切实盘
+                </div>
+              </div>
+              <div
+                className={`rounded-lg border p-3 ${
+                  milestone.stage === 'stage1_ready'
+                    ? 'bg-amber-500/10 border-amber-500/30'
+                    : 'bg-[#090d14] border-white/8'
+                }`}
+              >
+                <div className="text-slate-400">第 2 步 · 净值达 $2,200 (+700 U)</div>
+                <div className="text-slate-200 font-medium mt-1">
+                  手动提取 $500 U 落袋锁定收益，留 $1,700 U 继续跑
+                </div>
+              </div>
+              <div
+                className={`rounded-lg border p-3 ${
+                  milestone.stage === 'stage2_ready'
+                    ? 'bg-emerald-500/10 border-emerald-500/30'
+                    : 'bg-[#090d14] border-white/8'
+                }`}
+              >
+                <div className="text-slate-400">第 3 步 · 净值达 $3,000（回本里程碑）</div>
+                <div className="text-slate-200 font-medium mt-1">
+                  再提取 $1,000 U（100% 收回本金），剩余全为纯利润复利
+                </div>
+              </div>
+            </div>
+
+            <div className="space-y-1.5">
+              <div className="flex items-center justify-between text-[11px] text-slate-400">
+                <span>{milestone.label}</span>
+                <span className="font-mono tabular-nums">{milestone.progressPct}%</span>
+              </div>
+              <div className="w-full h-1.5 rounded-full bg-white/5 overflow-hidden">
+                <div
+                  className={`h-full transition-all duration-300 ${
+                    milestone.stage === 'stage2_ready'
+                      ? 'bg-emerald-500'
+                      : milestone.stage === 'stage1_ready'
+                        ? 'bg-amber-400'
+                        : 'bg-blue-500'
+                  }`}
+                  style={{ width: `${milestone.progressPct}%` }}
+                />
+              </div>
+            </div>
+          </section>
+        );
+      })()}
 
       {/* Personal On-Chain Positions Table */}
       <section className="bg-[#101622] border border-white/10 rounded-xl p-5">

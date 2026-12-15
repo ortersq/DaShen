@@ -12,12 +12,7 @@ import { isAddress } from 'viem';
 import { privateKeyToAccount } from 'viem/accounts';
 import WebSocket from 'ws';
 import {
-  A_ADDR,
-  B_ADDR,
-  C_ADDR,
   ENGINE_CONSTANTS,
-  L15_ADDR,
-  L7_ADDR,
   LEADERS,
   aggregateBatchFills,
   buildBarkNotifyUrl,
@@ -176,7 +171,10 @@ function createEmptyState(): PersistedBotState {
 export class HyperliquidCopyEngine {
   private startTimeMs = Date.now();
   private dryRun = process.env.DRY_RUN !== 'false';
-  private followXyz = process.env.FOLLOW_XYZ === 'true';
+  private followXyz =
+    process.env.FOLLOW_XYZ !== undefined
+      ? process.env.FOLLOW_XYZ === 'true'
+      : ENGINE_CONSTANTS.FOLLOW_XYZ;
   private notifyInDryRun = process.env.NOTIFY_IN_DRY_RUN === 'true';
 
   private masterAddress = '';
@@ -737,7 +735,7 @@ export class HyperliquidCopyEngine {
           }
         });
       }
-      this.logMsg('WebSocket 实时成交订阅已建立（纯加密铁三角 A_2312 / B_7f1e / C_15）');
+      this.logMsg('WebSocket 实时成交订阅已建立（高胜率阿尔法铁三角 B_7f1e / E_7 / C_15）');
     } catch (e) {
       this.wsConnected = false;
       this.logMsg(`WebSocket 连接异常（已启用 12s REST 轮询兜底）: ${e instanceof Error ? e.message : String(e)}`);

@@ -302,7 +302,7 @@ export function LeaderHistoryView({ token }: LeaderHistoryViewProps) {
               </span>
             </div>
             <p className="text-xs text-slate-400 mt-1 leading-relaxed">
-              直连 Hyperliquid L1 主网提取纯加密铁三角三位跟踪大神（A_2312 3.3年均衡王、B_7f1e 宏观偏空核、C_15 震荡常青补丁）的全部真实成交账单。包含每一笔开仓、平仓、成交均价、名义价值、平仓盈亏、手续费、Taker/Maker撮合角色与区块哈希。
+              直连 Hyperliquid L1 主网提取高胜率阿尔法铁三角三位跟踪大神（B_7f1e 宏观空头对冲、E_7 美股指数爆发核、C_15 震荡常青减震器）的全部真实成交账单。包含每一笔开仓、平仓、成交均价、名义价值、平仓盈亏、手续费、Taker/Maker撮合角色与区块哈希。
             </p>
           </div>
 

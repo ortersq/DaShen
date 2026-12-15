@@ -25,44 +25,48 @@ MASTER_ADDRESS = "0x你的主钱包公开地址"     # 42位 0x 开头主钱包�
 AGENT_PRIVATE_KEY = "你的API_Wallet私钥"   # 从 app.hyperliquid.xyz/API 生成（无提现权限，最长180天有效）
 
 DRY_RUN = True          # 【安全开关】True=模拟演习只打日志不真下单；按流程验证无误后再改 False
-FOLLOW_XYZ = False      # ✅ 关闭美股/传统资产，100% 专注深度最好的纯加密主流合约！
+FOLLOW_XYZ = True       # ✅ 必须开启！E_7 主打美股指数与科技股永续 (xyz: 合约)
 
 # Web 前台监控界面配置
 WEB_HOST = "127.0.0.1"  # 默认仅本机/SSH隧道安全访问；若要手机直接连公网IP请改为 "0.0.0.0"
 WEB_PORT = 8080
 WEB_PASSWORD = "请改成你的复杂密码123"     # 务必修改为强密码！
 
-# 终极纯加密三核大神配置（14个月零同亏铁三角）
-A_ADDR = "0x2312171890250347dbf1b082bdf7950504909e92"   # 3.3年 BTC/ETH/SOL 均衡底仓 (月费~$1.1/1000U)
-B_ADDR = "0x7f1e97d8eb3ddb8659cb59d611becc438f89b7a2"   # 404天 宏观纯加密偏空核 (月费~$1.2/1000U)
-C_ADDR = "0xd46979f07f5d1e86ae2dcc5e6e0f3af5fe270471"   # 474天 原#15震荡补丁核 (配30%月费仅~$6.5)
+# 高胜率阿尔法铁三角 (1,500 U 最优配比：预期扣费年化 +695.4% | 最大月度连撤 16.9% | 月度胜率 78.6% | 3秒直通率 98.5%)
+B_ADDR = "0x7f1e97d8eb3ddb8659cb59d611becc438f89b7a2"   # 404天 宏观加密大空头 (40% = $600)
+E_ADDR = "0xf04ac903c91a028c9a6de6dcb86875920f02206c"   # #7 美股指数与科技高频猎手 (40% = $600)
+C_ADDR = "0xd46979f07f5d1e86ae2dcc5e6e0f3af5fe270471"   # 474天 #15 纯加密震荡常青减震器 (20% = $300)
+ANCHOR_ADDR = B_ADDR                                    # 极端低余额单核锚定核心
+A_ADDR = "0x2312171890250347dbf1b082bdf7950504909e92"   # 向后兼容保留常量（未参与当前铁三角调度）
 
 LEADERS = {
-    A_ADDR: {
-        "name": "A_2312_3.3年均衡王",
-        "tri_weight": 0.35,
-        "dual_weight": 0.55,
-        "init_equity": 693337.0
-    },
     B_ADDR: {
-        "name": "B_7f1e_宏观偏空核",
-        "tri_weight": 0.35,
-        "dual_weight": 0.45,
-        "init_equity": 865730.0
+        "name": "B_7f1e_宏观空头对冲",
+        "tri_weight": 0.40,
+        "dual_weight": 0.50,
+        "init_equity": 836678.0
+    },
+    E_ADDR: {
+        "name": "E_7_美股指数爆发核",
+        "tri_weight": 0.40,
+        "dual_weight": 0.50,
+        "init_equity": 74736.0
     },
     C_ADDR: {
-        "name": "C_15_震荡常青补丁",
-        "tri_weight": 0.30,
+        "name": "C_15_震荡常青减震器",
+        "tri_weight": 0.20,
         "dual_weight": 0.00,
-        "init_equity": 126898.0
+        "init_equity": 122137.0
     }
 }
 
-# 三档滞回自动切换阈值：<550单核(100% A) -> >=550双核(55%A+45%B) -> >=850三核(35%A+35%B+30%C)
+# 三档滞回自动切换阈值：<550单核(100% B_7f1e) -> >=550双核(50%B+50%E) -> >=850铁三角(40%B+40%E+20%C)
 ENTER_DUAL_EQUITY = 550.0
 EXIT_DUAL_EQUITY  = 450.0
 ENTER_TRI_EQUITY  = 850.0
 EXIT_TRI_EQUITY   = 750.0
+ENTER_MULTI_EQUITY = ENTER_TRI_EQUITY
+EXIT_MULTI_EQUITY  = EXIT_TRI_EQUITY
 
 # 风控与防发疯物理保险丝
 MAX_ORDER_LEVERAGE = 10      # 单币种最大杠杆（自动兼容全仓与逐仓）
@@ -532,7 +536,7 @@ def refresh_my_snapshot(debug_log=False):
 
 
 def determine_auto_weights(my_eq):
-    """三档滞回全自动切换：<550单核(100% A) | 550~850双核(55%A+45%B) | >=850三核(35%A+35%B+30%C)"""
+    """三档滞回全自动切换：<550单核(100% B_7f1e) | 550~850双核(50%B+50%E) | >=850铁三角(40%B+40%E+20%C)"""
     global auto_mode_desc
     changed = False
     with state_lock:
@@ -567,7 +571,7 @@ def determine_auto_weights(my_eq):
                 for a, cfg in LEADERS.items():
                     live_weights[a] = cfg["tri_weight"]
                     leader_only_reduce[a] = False
-                auto_mode_desc = f"自动三核 (余额 ${my_eq:,.0f}，35%A + 35%B + 30%C)"
+                auto_mode_desc = f"高胜率铁三角三核 (余额 ${my_eq:,.0f}，40%B + 40%E + 20%C)"
             elif target_tier == 2:
                 for a, cfg in LEADERS.items():
                     if cfg["dual_weight"] > 0:
@@ -582,11 +586,11 @@ def determine_auto_weights(my_eq):
                         if state["pending_delta"].get(a):
                             state["pending_delta"][a].clear()
                             changed = True
-                auto_mode_desc = f"自动双核 (余额 ${my_eq:,.0f}，55%A + 45%B{', C收尾中' if leader_only_reduce[C_ADDR] else ''})"
+                auto_mode_desc = f"双核进攻 (余额 ${my_eq:,.0f}，50%B + 50%E{', C收尾中' if leader_only_reduce[C_ADDR] else ''})"
             else:
                 closing_names = []
                 for a, cfg in LEADERS.items():
-                    if a == A_ADDR:
+                    if a == ANCHOR_ADDR:
                         live_weights[a] = 1.0
                         leader_only_reduce[a] = False
                     elif has_real_pos(a):
@@ -600,7 +604,7 @@ def determine_auto_weights(my_eq):
                             state["pending_delta"][a].clear()
                             changed = True
                 tail_str = f" ({'/'.join(closing_names)}收尾中)" if closing_names else ""
-                auto_mode_desc = f"自动单核 (余额 ${my_eq:,.0f}，100% 专注 A_0x2312){tail_str}"
+                auto_mode_desc = f"单核锚定 (余额 ${my_eq:,.0f}，100% 专注 B_7f1e){tail_str}"
 
             if prev_tier != target_tier:
                 state["tier"] = target_tier
@@ -1369,7 +1373,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>Hyperliquid 纯加密三核跟单控制台</title>
+<title>Hyperliquid 高胜率阿尔法铁三角跟单控制台</title>
 <style>
   :root { --bg:#0b0f17; --card:#131a26; --border:#1f2a3d; --text:#e2e8f0; --muted:#8b9bb4; --green:#10b981; --red:#ef4444; --amber:#f59e0b; --blue:#3b82f6; }
   * { box-sizing:border-box; margin:0; padding:0; }
@@ -1422,7 +1426,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
 <div class="wrap">
   <div class="header">
     <div class="title">
-      ⚡ Hyperliquid 纯加密三核跟单台
+      ⚡ Hyperliquid 高胜率阿尔法铁三角跟单台
       <span id="modeBadge" class="badge badge-dry">加载中...</span>
       <span id="autoModeBadge" class="badge badge-auto">--</span>
       <span id="notifyBadge" class="badge badge-dry">手机推送: --</span>
@@ -1456,6 +1460,20 @@ HTML_PAGE = r"""<!DOCTYPE html>
       <div class="kpi-label">稳定运行时间 (刷新 <span id="updatedAt">--</span>)</div>
       <div class="kpi-val mono" style="font-size:20px;margin-top:4px;" id="uptime">--</div>
       <div class="kpi-sub" id="masterShort">主地址: --</div>
+    </div>
+  </div>
+
+  <div class="card" style="margin-bottom:20px;">
+    <div class="sec-title">
+      <span>🏆 1,500 U 高胜率阿尔法铁三角 (40% B_7f1e + 40% E_7 + 20% C_15) & 抽本出金纪律</span>
+      <span id="milestoneStatus" class="mono" style="font-size:12px;color:#60a5fa;">--</span>
+    </div>
+    <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:10px;font-size:12px;">
+      <div style="background:#0e1420;border:1px solid var(--border);border-radius:8px;padding:10px;"><div class="kpi-label">预期扣费年化</div><b class="pos mono" style="font-size:15px;">+695.4%</b></div>
+      <div style="background:#0e1420;border:1px solid var(--border);border-radius:8px;padding:10px;"><div class="kpi-label">历史最大月连撤</div><b class="mono" style="font-size:15px;">16.9%</b></div>
+      <div style="background:#0e1420;border:1px solid var(--border);border-radius:8px;padding:10px;"><div class="kpi-label">月度胜率 / 3秒直通率</div><b class="mono" style="font-size:15px;">78.6% / 98.5%</b></div>
+      <div style="background:#0e1420;border:1px solid var(--border);border-radius:8px;padding:10px;"><div class="kpi-label">第2步 · 抽利润阶段</div><b class="mono">$2,200 提 $500</b></div>
+      <div style="background:#0e1420;border:1px solid var(--border);border-radius:8px;padding:10px;"><div class="kpi-label">第3步 · 零本金复利</div><b class="mono">$3,000 再提 $1,000</b></div>
     </div>
   </div>
 
@@ -1542,7 +1560,12 @@ function render(d) {
   document.getElementById("myNotional").innerText = fmtUsd(d.account.notional);
   document.getElementById("myLev").innerText = d.account.leverage + "x";
   document.getElementById("maxLev").innerText = d.max_leverage;
-  document.getElementById("cfgInfo").innerText = d.follow_xyz ? "加密 + XYZ美股 (VWAP防扫盘)" : "纯加密主流永续 (VWAP防扫盘)";
+  document.getElementById("cfgInfo").innerText = d.follow_xyz ? "加密 + XYZ美股 (E_7 已启用 · VWAP防扫盘)" : "⚠️ 纯加密 (未开启XYZ，E_7美股将漏单)";
+  const eqNum = Number(d.account.equity || 0);
+  const msEl = document.getElementById("milestoneStatus");
+  if (eqNum >= 3000) msEl.innerText = "🎯 已达 $3,000：建议提取 $1,000 实现 100% 零本金复利";
+  else if (eqNum >= 2200) msEl.innerText = "🎯 已破 $2,200：建议先提 $500 落袋，下一目标 $3,000";
+  else msEl.innerText = `距离首笔出金 $2,200 (提 $500) 还差 $${Math.max(0, 2200 - eqNum).toFixed(0)}`;
   document.getElementById("safetyInfo").innerText = `${d.open_waves_1h}/${d.max_open_waves_1h}`;
   document.getElementById("absMode").innerText = d.abstraction_mode;
   document.getElementById("updatedAt").innerText = d.account.updated_at;
@@ -1841,13 +1864,13 @@ def make_ws_cb(leader):
 if __name__ == "__main__":
     validate_and_init_clients()
     threading.Thread(target=start_web_server, daemon=True).start()
-    log_msg(f"🚀 终极三核纯加密跟单引擎启动 | 模式: {'【模拟演习 DRY_RUN】' if DRY_RUN else '【实盘 LIVE】'} | XYZ: {FOLLOW_XYZ}")
+    log_msg(f"🚀 高胜率阿尔法铁三角跟单引擎启动 | 模式: {'【模拟演习 DRY_RUN】' if DRY_RUN else '【实盘 LIVE】'} | XYZ: {FOLLOW_XYZ}")
 
     eq0, _ = refresh_my_snapshot(debug_log=True)
     refresh_dynamic_ratios_and_guards(eq0)
     log_msg(f"💰 自动识别净值: ${eq0:,.2f} -> {auto_mode_desc}")
     reconcile_on_startup()
-    send_phone_notify(f"🚀 三核纯加密引擎已启动\n模式: {'模拟演习' if DRY_RUN else '实盘交易'}\n净值: ${eq0:,.2f}\n{auto_mode_desc}")
+    send_phone_notify(f"🚀 高胜率阿尔法铁三角引擎已启动\n模式: {'模拟演习' if DRY_RUN else '实盘交易'}\n净值: ${eq0:,.2f}\n{auto_mode_desc}")
 
     for addr, cfg in LEADERS.items():
         info.subscribe({"type": "userFills", "user": addr}, make_ws_cb(addr))

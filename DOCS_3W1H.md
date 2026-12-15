@@ -1,6 +1,6 @@
-# Hyperliquid 纯加密铁三角自适应跟单系统 · 3W1H 完整技术说明文档
+# Hyperliquid 高胜率阿尔法铁三角自适应跟单系统 · 3W1H 完整技术说明文档
 
-> 本文档严格依据当前项目真实源码编写（`src/engine/copyLogic.ts`、`src/server/botEngine.ts`、`src/server/auth.ts`、`server.ts`、`src/App.tsx`、`src/components/*`、`python/hl_copy_bot.py`、`deploy.sh`、`update.sh`），采用 **3W1H（What / Why / Where & When / How）** 结构完整拆解系统架构、策略数学模型、极端风控边界与运维规范。
+> 本文档严格依据当前项目真实源码编写（`src/engine/copyLogic.ts`、`src/server/botEngine.ts`、`src/server/auth.ts`、`server.ts`、`src/App.tsx`、`src/components/*`、`python/hl_copy_bot.py`、`deploy.sh`、`update.sh`），采用 **3W1H（What / Why / Where & When / How）** 结构完整拆解系统架构、1,500 U 铁三角配比模型、抽本出金纪律、极端风控边界与运维规范。
 
 ---
 
@@ -19,17 +19,17 @@
 
 ---
 
-### 1.2 真实追踪标的：纯加密铁三角（`LEADERS`）
+### 1.2 真实追踪标的：高胜率阿尔法铁三角（`LEADERS` · 1,500 U 最优配比）
 
-系统默认关闭传统美股合约开关（`FOLLOW_XYZ = false`），100% 聚焦流动性深度最佳的纯加密主流永续合约三位大神（定义于 `src/engine/copyLogic.ts` 与 `python/hl_copy_bot.py`）：
+系统默认开启传统美股/指数合约开关（`FOLLOW_XYZ = true`，为 `E_7` 的 `xyz:` 美股与指数永续合约所必需），追踪以下三位互补型大神（定义于 `src/engine/copyLogic.ts` 与 `python/hl_copy_bot.py`）：
 
-| 代号 | 链上地址 | 三核配额 (`triWeight`) | 双核配额 (`dualWeight`) | 单核配额 | 基准初始净值 (`initEquity`) |
+| 代号 | 链上地址 | 三核配额 (`triWeight`, ≥$850) | 双核配额 (`dualWeight`, $550~$850) | 单核锚定配额 (<$550) | 基准初始净值 (`initEquity`) |
 | :--- | :--- | :---: | :---: | :---: | :---: |
-| **A_2312_3.3年均衡王** | `0x2312171890250347dbf1b082bdf7950504909e92` | `35%` | `55%` | `100%` | `$693,337.0` |
-| **B_7f1e_宏观偏空核** | `0x7f1e97d8eb3ddb8659cb59d611becc438f89b7a2` | `35%` | `45%` | `0%`（仅平不开） | `$865,730.0` |
-| **C_15_震荡常青补丁** | `0xd46979f07f5d1e86ae2dcc5e6e0f3af5fe270471` | `30%` | `0%`（仅平不开） | `0%`（仅平不开） | `$126,898.0` |
+| **B_7f1e_宏观空头对冲** (`ANCHOR_ADDR`) | `0x7f1e97d8eb3ddb8659cb59d611becc438f89b7a2` | `40%`（1,500 U 分配 `$600`） | `50%` | `100%` | `$836,678.0` |
+| **E_7_美股指数爆发核** (`L7_ADDR`) | `0xf04ac903c91a028c9a6de6dcb86875920f02206c` | `40%`（1,500 U 分配 `$600`） | `50%` | `0%`（仅平不开） | `$74,736.0` |
+| **C_15_震荡常青减震器** (`L15_ADDR`) | `0xd46979f07f5d1e86ae2dcc5e6e0f3af5fe270471` | `20%`（1,500 U 分配 `$300`） | `0%`（仅平不开） | `0%`（仅平不开） | `$122,137.0` |
 
-> 注：`src/engine/copyLogic.ts` 中仍保留 `L15_ADDR = C_ADDR` 与 `L7_ADDR` 作为向后兼容导出常量，但核心调度表 `LEADERS` 仅追踪上述三位纯加密大神。
+> 注：`src/engine/copyLogic.ts` 中仍保留 `A_ADDR`、`L15_ADDR = C_ADDR`、`L7_ADDR = E_ADDR` 作为向后兼容导出常量；在 1,500 U 本金下，该铁三角预期扣费年化 `+695.4%`、历史最大月度连撤 `16.9%`、月度胜率 `78.6%`（11/14 个月盈利）、全员 3 秒直通率 `98.5%`、预估月均摩擦费约 `$21.7`。
 
 ---
 
@@ -37,10 +37,10 @@
 
 | 参数名 | 真实默认值 | 含义与作用边界 |
 | :--- | :--- | :--- |
-| `ENTER_DUAL_EQUITY` / `EXIT_DUAL_EQUITY` | `550.0` / `450.0` | 升入 / 跌出“双核模式”的净值滞回上下限（USD） |
-| `ENTER_TRI_EQUITY` / `EXIT_TRI_EQUITY` | `850.0` / `750.0` | 升入 / 跌出“三核模式”的净值滞回上下限（USD） |
+| `ENTER_DUAL_EQUITY` / `EXIT_DUAL_EQUITY` | `550.0` / `450.0` | 升入 / 跌出“双核进攻模式 (`50% B + 50% E`)”的净值滞回上下限（USD） |
+| `ENTER_TRI_EQUITY` / `EXIT_TRI_EQUITY` | `850.0` / `750.0` | 升入 / 跌出“高胜率铁三角 (`40% B + 40% E + 20% C`)”的净值滞回上下限（USD） |
 | 低余额保护阈值（策略内置） | `50.0` | 账户净值 `< $50` 时所有有仓大神切入 `onlyReduce`，空仓大神归零休眠 |
-| `FOLLOW_XYZ` | `false` | 是否监听/查询 `xyz:` 传统资产永续 DEX（Node 端支持 `.env` 或网页弹窗热切换） |
+| `FOLLOW_XYZ` | `true` | 默认开启！同步监听与查询 `xyz:` 美股指数及个股永续 DEX（支持 `.env` 或网页弹窗热切换） |
 | `MAX_ORDER_LEVERAGE` | `10` | 单币种请求杠杆上限（下单前会与 `meta().universe[].maxLeverage` 取较小值） |
 | `MAX_ACCOUNT_LEVERAGE` | `11.0` | 账户总名义敞口 / 净值封顶倍数，超限拦截新增风险开仓 |
 | `LEADER_MIN_EQUITY` | `30000.0` | 大神实时净值低于 `$30,000` 时自动暂停跟其新开仓（仍允许平仓） |
@@ -91,11 +91,11 @@
 
 ## 二、WHY：为什么这样设计？（核心风控逻辑与防坑机制拆解）
 
-### 2.1 为什么设计“三档滞回权重 + 只平不开 (`onlyReduce`)”？
+### 2.1 为什么选择 `B_7f1e (40%) + E_7 (40%) + C_15 (20%)` 铁三角及滞回权重？
 
-- **小资金最小下单门槛制约**：Hyperliquid 最小下单额为 `$10`（系统设 `$10.5`）。如果小账户也硬拆成三份跟单，每个大神分到的比例太低，绝大多数正常调仓都会跌破 `$10.5` 变成无法成交的碎片。因此小于 `$550` 时 100% 集中跟随稳健均衡核 `A`；`$550 ~ $850` 切入 `55% A + 45% B`；`>= $850` 开启完整三核 `35% A + 35% B + 30% C`。
-- **滞回区间防抖**：升舱与降舱之间设置 `$100` 缓冲带（双核 `550/450`、三核 `850/750`），防止账户净值在阈值边缘因正常浮盈浮亏波动而频繁切换档位。
-- **平滑收尾不硬砍**：当资金回落导致 `B` 或 `C` 退出配额时，只要其 `virtualPos` 中仍有持仓，系统**不会强行市价割肉**，而是将其标记为 `onlyReduce = true`（保留原配额用于计算平仓数量），只允许跟平、拦截新开仓，直到大神自然平完清零后才将其权重彻底归 `0`。
+- **进攻矛与震荡盾互补**：`B_7f1e`（做空 BTC/ETH 等加密大盘）与 `E_7`（做空/做多纳指、微策略、礼来等美股科技标）是高赔率进攻双箭头；在 `1,500 U` 本金下各分 `$600`（合计 80%）直通率极高，再配合 `20%`（`$300`）的 `C_15` 纯加密短波段常青补丁作为减震器，在双箭头休息或震荡回撤时持续造血，把历史最大月度连撤压低至 `16.9%`。
+- **小资金最小下单门槛制约**：Hyperliquid 最小下单额为 `$10`（系统设 `$10.5`）。当资金 `< $550` 时 100% 集中锚定宏观空头核心 `B_7f1e`（`ANCHOR_ADDR`）；`$550 ~ $850` 切入双核进攻 `50% B + 50% E`；`>= $850`（含 1,500 U 目标盘面）全开完整铁三角 `40% B + 40% E + 20% C`。
+- **滞回区间防抖与平滑收尾**：升舱与降舱之间设置 `$100` 缓冲带（双核 `550/450`、三核 `850/750`）。当资金回落导致 `E` 或 `C` 退出配额时，若其 `virtualPos` 中仍有持仓，系统将其标记为 `onlyReduce = true` 只平不开，直到自然清仓才将权重彻底归 `0`。
 
 ### 2.2 为什么需要“名下虚拟账本 (`virtualPos`) + 蓄水池 (`pendingDelta`)”？
 
@@ -132,13 +132,13 @@
 
 | 文件路径 | 核心职责 |
 | :--- | :--- |
-| `src/engine/copyLogic.ts` | 纯逻辑与策略核心库（无网络/IO 副作用）：权重滞回 `determineAutoWeights`、比例计算 `computeSafeLeaderRatio`、24h 净充入 `compute24hNetInflow`、去重键/币种过滤、批次排序与聚合 `aggregateBatchFills`、全平规划 `planFullCloseOnLeaderFlat`、波次熔断 `checkAndRecordOpenWave`、Bark URL 编码、精度与价格截断 |
-| `src/engine/copyLogic.test.ts` | 基于 `tsx --test` 的 `15` 个核心单元测试，覆盖上述全部纯逻辑边界 |
+| `src/engine/copyLogic.ts` | 纯逻辑与策略核心库（无网络/IO 副作用）：`STRATEGY_PROFILE` 与 `getWithdrawalMilestoneState` 抽本进度计算、权重滞回 `determineAutoWeights`、比例计算 `computeSafeLeaderRatio`、24h 净充入 `compute24hNetInflow`、去重键/币种过滤、批次排序与聚合 `aggregateBatchFills`、全平规划 `planFullCloseOnLeaderFlat`、波次熔断 `checkAndRecordOpenWave`、Bark URL 编码、精度与价格截断 |
+| `src/engine/copyLogic.test.ts` | 基于 `tsx --test` 的核心单元测试，覆盖 3 档铁三角配比、出金里程碑及全部纯逻辑边界 |
 | `src/server/botEngine.ts` | Node.js 实时执行引擎 `HyperliquidCopyEngine`：管理 WebSocket 订阅、5 大定时器、账户抽象识别、IOC 限价下单、本地文件持久化、通知发送与 30 天详细成交流水聚合 |
 | `src/server/auth.ts` | Web 控制台密码存储（`scrypt`）、校验与 7 天 HMAC-SHA256 Token 鉴权 |
 | `server.ts` | Express 服务入口（开发模式挂载 Vite 中间件，生产模式静态托管 `dist/`）及全部 `/api/*` 路由 |
 | `src/App.tsx` | 前端主壳：登录态门禁、`3s` 轮询 `/api/status`、4 大视图切换与紧急全平二次确认弹窗 |
-| `src/components/OverviewView.tsx` | 总览控制台：状态/心跳监控条、4 格 KPI、三大神配额与虚实账本卡片、个人链上真实持仓表 |
+| `src/components/OverviewView.tsx` | 总览控制台：状态/心跳监控条、4 格 KPI、1,500 U 铁三角指标与三步抽本出金追踪面板、`FOLLOW_XYZ` 未开启警示、三大神配额与虚实账本卡片、个人链上真实持仓表 |
 | `src/components/LeadersDetailView.tsx` | 大神实时仓位视图：3 位大神切换、当前真实持仓明细与近 24h 最新 12 笔真实成交 |
 | `src/components/LeaderHistoryView.tsx` | 30 天深度操作日志：7/14/30 天拉取、5 维统计卡、市场/动作/Taker 筛选、链上字段展开、CSV 导出 |
 | `src/components/LogsView.tsx` | 运行日志视图：关键字检索、一键复制排障报告、导出 `.txt` |
@@ -229,11 +229,11 @@ aggregateBatchFills (时间/tid 正序排序 -> 计算 vwapPx -> 分类 Open / C
 - **只读模式 (`readonly`)**：仅填写 42 位 `0x` 主钱包公钥地址（`MASTER_ADDRESS`），可查询个人真实链上净值、持仓与自动档位，**绝不触发真实下单**。
 - **完整模式 (`full`)**：额外传入在 `app.hyperliquid.xyz/API` 申请的无提现权限 `API Wallet` 私钥（Web 弹窗输入时仅驻留服务端内存，绝不写磁盘或返传前端；生产部署建议写入 `.env` 并保持 `0600` 权限）。
 
-#### 2. 实盘前推荐操作顺序
+#### 2. 1,500 U 铁三角实盘与“三步走抽本出金”纪律
 
-1. 保持 `DRY_RUN = true` 并绑定主钱包地址，观察总览卡片确认 **实时净值、账户抽象模式（`unifiedAccount` / `default`）、各核缩放比例及跟单起跟门槛** 均与链上一致。
-2. 在弹窗中配置 Telegram Bot Token + Chat ID 或 Bark/飞书/钉钉 Webhook，点击 **“立即测试推送连通性”** 验证手机能否收到通知。
-3. 模拟演习观测到完整开平流程与日志回执正常后，再将 `DRY_RUN` 切换为 `false` 进入实盘模式（首次实盘前请确认 API Wallet 私钥未过期，Hyperliquid API 私钥最长有效期为 180 天）。
+1. **第 1 步（模拟演习 `24~48h`）**：保持 `DRY_RUN = true` 并确认 `FOLLOW_XYZ = true`（确保 `E_7` 的 `xyz:` 美股合约可正常监听），观察总览卡片确认 **实时净值、账户抽象模式（`unifiedAccount` / `default`）、三核 40%/40%/20% 缩放比例与跟单起跟门槛** 均与链上一致，并在弹窗测试 Telegram/Webhook 推送连通性；确认无误后将 `DRY_RUN` 切换为 `false` 进入实盘（API Wallet 私钥最长有效期 180 天）。
+2. **第 2 步（净值冲上 `$2,200` 提 `$500`）**：当账户净值由 `1,500 U` 滚至 `$2,200`（浮盈/已实现达 `+700 U`）时，总览面板会亮起首阶段达标提示——手动从 Hyperliquid 提取 `$500 U` 落袋锁定利润。
+3. **第 3 步（净值冲上 `$3,000` 再提 `$1,000`）**：继续运行直至净值达到 `$3,000`，手动提取剩余 `$1,000 U` 本金，至此 `1,500 U` 初始本金 **100% 安全撤回**，后续账户内留存纯利润继续无压力复利运转。
 
 #### 3. 服务器部署与不停机升级（`deploy.sh` / `update.sh`）
 
