@@ -174,7 +174,7 @@ test('calculateFilledSizeFromOrderStatus is conservative for IOC order states', 
 });
 
 test('restPollStartTime resumes old durable cursors after outages longer than 15 minutes', () => {
-  const now = 10_000_000;
+  const now = 10_000_000_000;
   const previous = now - 4 * 60 * 60 * 1000;
   assert.equal(restPollStartTime(previous, now), previous - 120000);
   assert.equal(restPollStartTime(0, now), now);
