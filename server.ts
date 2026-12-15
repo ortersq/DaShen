@@ -116,9 +116,13 @@ async function main() {
     res.json({ ok: true, status: engine.getStatusSnapshot() });
   });
 
-  app.post('/api/toggle_global_pause', requireAuth, (_req, res) => {
-    engine.toggleGlobalPause();
-    res.json({ ok: true, status: engine.getStatusSnapshot() });
+  app.post('/api/toggle_global_pause', requireAuth, async (_req, res) => {
+    try {
+      await engine.toggleGlobalPause();
+      res.json({ ok: true, status: engine.getStatusSnapshot() });
+    } catch (e) {
+      res.status(409).json({ error: e instanceof Error ? e.message : '全局暂停状态更新失败' });
+    }
   });
 
   app.post('/api/emergency_close_all', requireAuth, async (_req, res) => {
