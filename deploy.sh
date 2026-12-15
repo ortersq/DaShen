@@ -34,7 +34,7 @@ fi
 
 # 2. 安装依赖并编译构建
 echo "[2/5] 安装项目依赖并编译构建..."
-npm install
+npm install --legacy-peer-deps
 npm run build
 
 # 3. 初始化 .env 环境变量文件
@@ -100,5 +100,6 @@ echo "  部署完成！"
 echo "  访问地址: http://${PUBLIC_IP}:3000"
 echo "  查看日志: pm2 logs hl-copy-bot"
 echo "  重启服务: pm2 restart hl-copy-bot"
+echo "  无损更新: cd hl-copy-bot && bash update.sh"
 echo "  修改密钥: nano .env && pm2 restart hl-copy-bot"
 echo "============================================================"
