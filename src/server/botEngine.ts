@@ -231,6 +231,7 @@ export class HyperliquidCopyEngine {
   private accountSnapshotComplete = false;
   private isPolling = false;
   private emergencyClosing = false;
+  private restBackfillHealthy = false;
   private pendingRetryAfter = new Map<string, number>();
   private started = false;
 
@@ -440,6 +441,7 @@ export class HyperliquidCopyEngine {
     await this.refreshAll(true);
     await this.recoverInFlightOrders();
     this.reconcileOnStartup();
+    if (this.masterAddress) await this.pollLeadersRestFallback();
     this.setupSchedulers();
 
     if (this.getKeyMode() !== 'unconfigured') {
@@ -529,6 +531,7 @@ export class HyperliquidCopyEngine {
     await this.refreshAll(true);
     await this.recoverInFlightOrders();
     this.reconcileOnStartup();
+    await this.pollLeadersRestFallback();
     await this.connectWebSocket();
 
     const mode = this.getKeyMode();
@@ -991,6 +994,7 @@ export class HyperliquidCopyEngine {
       Boolean(this.state.manualPaused[addr]) ||
       Boolean(this.leaderAutoPaused[addr]) ||
       Boolean(this.state.onlyReduce[addr]) ||
+      !this.restBackfillHealthy ||
       (this.liveWeights[addr] ?? 0) <= 0
     );
   }
@@ -1652,9 +1656,51 @@ export class HyperliquidCopyEngine {
     }
   }
 
+  private async pollLeaderFillsByTime(
+    leader: string,
+    startTime: number,
+    endTime: number
+  ): Promise<boolean> {
+    let requestCount = 0;
+    const maxRequests = 64;
+    const collect = async (fromMs: number, toMs: number, depth: number): Promise<boolean> => {
+      requestCount += 1;
+      if (requestCount > maxRequests || depth > 32 || fromMs > toMs) return false;
+
+      let fills: FillEvent[];
+      try {
+        fills = await this.infoClient.userFillsByTime({
+          user: leader,
+          startTime: fromMs,
+          endTime: toMs,
+        }) as unknown as FillEvent[];
+      } catch {
+        return false;
+      }
+      if (!Array.isArray(fills)) return false;
+
+      for (const fill of fills) this.ingestFill(leader, fill);
+
+      // The endpoint caps a response at 2,000 fills. Split a capped time range
+      // recursively so dense periods are not silently truncated.
+      if (fills.length < 2000) return true;
+      if (fromMs >= toMs) return false;
+
+      const middle = Math.floor((fromMs + toMs) / 2);
+      if (middle < fromMs || middle >= toMs) return false;
+
+      const firstOk = await collect(fromMs, middle, depth + 1);
+      if (!firstOk) return false;
+      return collect(middle + 1, toMs, depth + 1);
+    };
+
+    return collect(startTime, endTime, 0);
+  }
+
   private async pollLeadersRestFallback(): Promise<void> {
     if (this.isPolling || !this.masterAddress) return;
     this.isPolling = true;
+    this.restBackfillHealthy = false;
     try {
       const nowMs = Date.now();
       const pollFrom = Math.max(
@@ -1662,26 +1708,24 @@ export class HyperliquidCopyEngine {
         Number(this.state.lastRestPoll || nowMs) - 120000
       );
 
-      // v6.3 Fix #1: advance lastRestPoll ONLY if ALL leaders' REST polls succeed
       const outcomes: boolean[] = [];
       for (const addr of Object.keys(LEADERS)) {
-        try {
-          const fills = await this.infoClient.userFillsByTime({ user: addr, startTime: pollFrom });
-          if (!Array.isArray(fills)) {
-            outcomes.push(false);
-            continue;
-          }
-          for (const f of fills) {
-            this.ingestFill(addr, f as unknown as FillEvent);
-          }
-          outcomes.push(true);
-        } catch {
-          outcomes.push(false);
-        }
+        outcomes.push(await this.pollLeaderFillsByTime(addr, pollFrom, nowMs));
       }
+
       if (shouldAdvanceRestPoll(outcomes)) {
         this.state.lastRestPoll = nowMs;
+        this.minSessionIngestMs = Math.max(0, nowMs - 120000);
+        this.restBackfillHealthy = this.saveState();
+        if (this.restBackfillHealthy) {
+          this.logMsg('[REST补单] 所有领导者时间窗口查询完成，补单游标已持久化');
+        }
+      } else {
+        this.restBackfillHealthy = false;
+        this.state.globalManualPause = true;
+        this.state.globalPauseReason = 'REST补单不完整或接口返回达到分页上限，已暂停新增风险';
         this.saveState();
+        this.logMsg('[REST补单异常] 至少一个领导者的成交历史未完整获取，系统暂停新增风险订单');
       }
     } finally {
       this.isPolling = false;
