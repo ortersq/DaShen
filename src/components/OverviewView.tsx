@@ -156,6 +156,25 @@ export function OverviewView({
           </div>
           <span aria-hidden="true" className="text-slate-600">·</span>
           <div className="text-slate-300">
+            <span>REST 补单: </span>
+            <span className={status.restBackfillHealthy ? 'text-emerald-300 font-medium' : 'text-amber-300 font-medium'}>
+              {status.restBackfillHealthy ? '完整' : '待确认 / 已暂停新开仓'}
+            </span>
+          </div>
+          <span aria-hidden="true" className="text-slate-600">·</span>
+          <div className="text-slate-300">
+            <span>待处理成交 / 未确认订单: </span>
+            <span className="font-mono text-slate-100">{status.pendingFillCount} / {status.inFlightOrderCount}</span>
+          </div>
+          <span aria-hidden="true" className="text-slate-600">·</span>
+          <div className="text-slate-300">
+            <span>风险快照: </span>
+            <span className={status.accountSnapshotComplete ? 'text-emerald-300 font-medium' : 'text-amber-300 font-medium'}>
+              {status.accountSnapshotComplete ? '完整' : '不完整 / 禁止新增风险'}
+            </span>
+          </div>
+          <span aria-hidden="true" className="text-slate-600">·</span>
+          <div className="text-slate-300">
             <span>WebSocket: </span>
             <span className={status.wsConnected ? 'text-emerald-300 font-medium' : 'text-amber-300 font-medium'}>
               {status.wsConnected ? '实时订阅活跃' : '备用 (REST 12s 轮询兜底中)'}
