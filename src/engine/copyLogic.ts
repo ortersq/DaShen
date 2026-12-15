@@ -12,14 +12,8 @@ export const LEADERS: Record<string, LeaderConfig> = {
   [L15_ADDR]: {
     address: L15_ADDR,
     name: '15_加密全Taker常青树',
-    dualWeight: 0.7,
+    dualWeight: 1.0,
     initEquity: 121502.0,
-  },
-  [L7_ADDR]: {
-    address: L7_ADDR,
-    name: '7_美股7连胜蜕变猎手',
-    dualWeight: 0.3,
-    initEquity: 72895.0,
   },
 };
 
@@ -33,7 +27,7 @@ export const ENGINE_CONSTANTS = {
   PAUSE_ON_BIG_DEPOSIT: true,
   MAX_OPENS_PER_HOUR: 20,
   MAX_SINGLE_ORDER_MULT: 4.0,
-  BATCH_WINDOW_SEC: 2.0,
+  BATCH_WINDOW_SEC: 3.0,
   REST_POLL_SEC: 12.0,
   MAX_RESTART_BACKFILL_MS: 900000,
   MIN_ORDER_USD: 10.5,
@@ -72,66 +66,29 @@ export interface AutoWeightsResult {
 
 export function determineAutoWeights(
   myEq: number,
-  params: {
+  _params: {
     virtualPos: Record<string, Record<string, number>>;
     pendingDelta: Record<string, Record<string, number>>;
     prevWasDual: boolean;
     prevOnlyReduce: Record<string, boolean>;
   }
 ): AutoWeightsResult {
-  const l7Vp = params.virtualPos[L7_ADDR] ?? {};
-  const l7Pd = params.pendingDelta[L7_ADDR] ?? {};
-  const l7HasPos =
-    Object.values(l7Vp).some((v) => Math.abs(v) > 1e-8) ||
-    Object.values(l7Pd).some((v) => Math.abs(v) > 1e-8);
-
   if (myEq < 50.0) {
     return {
-      liveWeights: { [L15_ADDR]: 0.0, [L7_ADDR]: 0.0 },
-      onlyReduce: { [L15_ADDR]: false, [L7_ADDR]: false },
-      wasDual: params.prevWasDual,
+      liveWeights: { [L15_ADDR]: 0.0 },
+      onlyReduce: { [L15_ADDR]: false },
+      wasDual: false,
       autoModeDesc: `余额 $${myEq.toFixed(1)} 过低(或未充USDC)，待机中`,
       changed: false,
     };
   }
 
-  const wantDual =
-    myEq >= ENGINE_CONSTANTS.ENTER_DUAL_EQUITY ||
-    (params.prevWasDual && myEq >= ENGINE_CONSTANTS.EXIT_DUAL_EQUITY);
+  const liveWeights: Record<string, number> = { [L15_ADDR]: 1.0 };
+  const onlyReduce: Record<string, boolean> = { [L15_ADDR]: false };
+  const autoModeDesc = `单核全天候模式 (余额 $${Math.round(myEq).toLocaleString('en-US')}，100% 专注 #15 常青树)`;
+  const changed = false;
 
-  const liveWeights: Record<string, number> = { [L15_ADDR]: 0, [L7_ADDR]: 0 };
-  const onlyReduce: Record<string, boolean> = { [L15_ADDR]: false, [L7_ADDR]: false };
-  let wasDual = params.prevWasDual;
-  let autoModeDesc = '';
-
-  if (!wantDual) {
-    liveWeights[L15_ADDR] = 1.0;
-    onlyReduce[L15_ADDR] = false;
-    wasDual = false;
-    if (l7HasPos) {
-      liveWeights[L7_ADDR] = LEADERS[L7_ADDR].dualWeight;
-      onlyReduce[L7_ADDR] = true;
-      autoModeDesc = '双核收尾中 (#7仅平不开，平完后自动切100%单核)';
-    } else {
-      liveWeights[L7_ADDR] = 0.0;
-      onlyReduce[L7_ADDR] = false;
-      autoModeDesc = `自动单核 (余额 $${Math.round(myEq).toLocaleString('en-US')}，100% 专注 #15)`;
-    }
-  } else {
-    liveWeights[L15_ADDR] = LEADERS[L15_ADDR].dualWeight;
-    liveWeights[L7_ADDR] = LEADERS[L7_ADDR].dualWeight;
-    onlyReduce[L15_ADDR] = false;
-    onlyReduce[L7_ADDR] = false;
-    wasDual = true;
-    autoModeDesc = `自动双核 (余额 $${Math.round(myEq).toLocaleString('en-US')}，70% #15 + 30% #7)`;
-  }
-
-  const changed =
-    Boolean(params.prevOnlyReduce[L7_ADDR]) !== onlyReduce[L7_ADDR] ||
-    Boolean(params.prevOnlyReduce[L15_ADDR]) !== onlyReduce[L15_ADDR] ||
-    params.prevWasDual !== wasDual;
-
-  return { liveWeights, onlyReduce, wasDual, autoModeDesc, changed };
+  return { liveWeights, onlyReduce, wasDual: false, autoModeDesc, changed };
 }
 
 export function computeSafeLeaderRatio(

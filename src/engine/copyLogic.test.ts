@@ -14,48 +14,22 @@ import {
   sortFillsChronologically,
 } from './copyLogic';
 
-test('determineAutoWeights enforces hysteresis between $500 and $600 and reduce-only unwind', () => {
+test('determineAutoWeights operates in permanent 100% single leader mode for #15', () => {
   const emptyState = {
-    virtualPos: { [L15_ADDR]: {}, [L7_ADDR]: {} },
-    pendingDelta: { [L15_ADDR]: {}, [L7_ADDR]: {} },
+    virtualPos: { [L15_ADDR]: {} },
+    pendingDelta: { [L15_ADDR]: {} },
     prevWasDual: false,
-    prevOnlyReduce: { [L15_ADDR]: false, [L7_ADDR]: false },
+    prevOnlyReduce: { [L15_ADDR]: false },
   };
 
   // Below $50 -> standby
   const low = determineAutoWeights(32, emptyState);
   assert.equal(low.liveWeights[L15_ADDR], 0);
-  assert.equal(low.liveWeights[L7_ADDR], 0);
 
-  // $550 starting from single -> stays single
-  const single550 = determineAutoWeights(550, emptyState);
-  assert.equal(single550.liveWeights[L15_ADDR], 1.0);
-  assert.equal(single550.liveWeights[L7_ADDR], 0.0);
-  assert.equal(single550.wasDual, false);
-
-  // $600 -> enters dual
-  const dual600 = determineAutoWeights(600, emptyState);
-  assert.equal(dual600.liveWeights[L15_ADDR], 0.7);
-  assert.equal(dual600.liveWeights[L7_ADDR], 0.3);
-  assert.equal(dual600.wasDual, true);
-
-  // $550 when previously dual -> stays dual (hysteresis!)
-  const stayDual550 = determineAutoWeights(550, { ...emptyState, prevWasDual: true });
-  assert.equal(stayDual550.liveWeights[L15_ADDR], 0.7);
-  assert.equal(stayDual550.liveWeights[L7_ADDR], 0.3);
-  assert.equal(stayDual550.wasDual, true);
-
-  // $490 when previously dual AND #7 still has open position -> #7 reduce-only
-  const unwind = determineAutoWeights(490, {
-    virtualPos: { [L15_ADDR]: {}, [L7_ADDR]: { 'xyz:NVDA': 0.5 } },
-    pendingDelta: { [L15_ADDR]: {}, [L7_ADDR]: {} },
-    prevWasDual: true,
-    prevOnlyReduce: { [L15_ADDR]: false, [L7_ADDR]: false },
-  });
-  assert.equal(unwind.liveWeights[L15_ADDR], 1.0);
-  assert.equal(unwind.liveWeights[L7_ADDR], 0.3);
-  assert.equal(unwind.onlyReduce[L7_ADDR], true);
-  assert.equal(unwind.wasDual, false);
+  // Any amount >= $50 -> 100% #15
+  const normal = determineAutoWeights(550, emptyState);
+  assert.equal(normal.liveWeights[L15_ADDR], 1.0);
+  assert.equal(normal.wasDual, false);
 });
 
 test('computeSafeLeaderRatio caps denominator drop at initEquity / 1.5', () => {
