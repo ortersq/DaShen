@@ -1663,6 +1663,7 @@ export class HyperliquidCopyEngine {
   ): Promise<boolean> {
     let requestCount = 0;
     const maxRequests = 64;
+    const uniqueFillTids = new Set<string>();
     const collect = async (fromMs: number, toMs: number, depth: number): Promise<boolean> => {
       requestCount += 1;
       if (requestCount > maxRequests || depth > 32 || fromMs > toMs) return false;
@@ -1679,7 +1680,13 @@ export class HyperliquidCopyEngine {
       }
       if (!Array.isArray(fills)) return false;
 
-      for (const fill of fills) this.ingestFill(leader, fill);
+      for (const fill of fills) {
+        uniqueFillTids.add(String(fill.tid ?? `${fill.time}:${fill.coin}:${fill.side}:${fill.sz}:${fill.px}`));
+        this.ingestFill(leader, fill);
+      }
+      // Hyperliquid exposes only its most recent 10,000 fills via userFillsByTime.
+      // Hitting that ceiling means earlier history may be unavailable; fail closed.
+      if (uniqueFillTids.size >= 10000) return false;
 
       // The endpoint caps a response at 2,000 fills. Split a capped time range
       // recursively so dense periods are not silently truncated.
@@ -1819,15 +1826,37 @@ export class HyperliquidCopyEngine {
     this.logMsg(`[前台操作] ${next ? '暂停' : '恢复'} [${cfg.name}] 新开仓`);
   }
 
-  public toggleGlobalPause(): void {
+  public async toggleGlobalPause(): Promise<void> {
     if (this.statePersistenceFault) {
-      this.logMsg('[保护] 状态文件写入异常，禁止解除全局暂停');
-      return;
+      throw new Error('状态文件写入异常，禁止解除全局暂停');
     }
     if (this.state.globalManualPause && Object.keys(this.state.inFlightOrders).length > 0) {
-      this.logMsg('[保护] 存在未确认订单，禁止解除全局暂停；请先核实交易所订单状态');
-      return;
+      throw new Error('存在未确认订单，禁止解除全局暂停；请先核实交易所订单状态');
     }
+
+    if (this.state.globalManualPause && !this.dryRun && this.getKeyMode() !== 'unconfigured') {
+      if (!this.restBackfillHealthy) throw new Error('REST 补单尚未完成，不能恢复跟单');
+      const onchain = await this.getAccountPositionsStrict();
+      const coins = new Set<string>(onchain.keys());
+      for (const leader of Object.keys(LEADERS)) {
+        for (const coin of Object.keys(this.state.virtualPos[leader] ?? {})) coins.add(coin);
+      }
+      const mismatches: string[] = [];
+      for (const coin of coins) {
+        const virtual = Object.keys(LEADERS).reduce(
+          (sum, leader) => sum + (this.state.virtualPos[leader]?.[coin] ?? 0),
+          0
+        );
+        const actual = onchain.get(coin)?.szi ?? 0;
+        if (Math.abs(virtual - actual) > 1e-5) {
+          mismatches.push(`${coin}: 本地=${virtual.toFixed(6)}, 链上=${actual.toFixed(6)}`);
+        }
+      }
+      if (mismatches.length > 0) {
+        throw new Error(`账本与链上仓位仍不一致，拒绝恢复跟单：${mismatches.join('; ')}`);
+      }
+    }
+
     this.state.globalManualPause = !this.state.globalManualPause;
     if (this.state.globalManualPause) {
       this.state.globalPauseReason = '手动全局暂停';
@@ -1835,7 +1864,7 @@ export class HyperliquidCopyEngine {
       this.state.globalPauseReason = '';
       this.state.openTimestamps = [];
     }
-    this.saveState();
+    if (!this.saveState()) throw new Error('暂停状态持久化失败');
     this.logMsg(
       `[前台操作] ${
         this.state.globalManualPause ? '开启全局暂停开新仓' : '恢复全局正常跟单(已清空1h计数器)'
