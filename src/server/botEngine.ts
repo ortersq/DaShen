@@ -1159,7 +1159,7 @@ export class HyperliquidCopyEngine {
   }
 
   private async recoverInFlightOrders(): Promise<void> {
-    if (this.isRecoveringOrders) return;
+    if (this.isRecoveringOrders || this.isFlushing) return;
     const intents = Object.entries(this.state.inFlightOrders ?? {});
     if (intents.length === 0) return;
 
@@ -1773,7 +1773,6 @@ export class HyperliquidCopyEngine {
   private async pollLeadersRestFallback(): Promise<void> {
     if (this.isPolling || !this.masterAddress) return;
     this.isPolling = true;
-    this.restBackfillHealthy = false;
     try {
       const nowMs = Date.now();
       const pollFrom = Math.max(
@@ -1979,7 +1978,13 @@ export class HyperliquidCopyEngine {
     this.logMsg('[紧急] 手动触发一键全平所有仓位');
 
     try {
-      while (this.isFlushing) await new Promise<void>((resolve) => setTimeout(resolve, 50));
+      while (this.isFlushing || this.isRecoveringOrders) {
+        await new Promise<void>((resolve) => setTimeout(resolve, 50));
+      }
+      await this.recoverInFlightOrders();
+      if (Object.keys(this.state.inFlightOrders).length > 0) {
+        throw new Error('存在尚未确认的旧订单，紧急全平暂不提交新订单；请先核实旧订单状态');
+      }
       this.fillBuffer.clear();
 
       if (this.dryRun) {
