@@ -81,7 +81,7 @@ export function OverviewView({
               未配置主钱包地址与 API 私钥 · 个人账户保持空状态
             </h2>
             <p className="text-xs text-slate-300 max-w-3xl leading-relaxed">
-              当前不展示任何虚假持仓、模拟净值或伪造交易日志。下方两位跟踪大神（#15 与 #7）已直连 Hyperliquid 主网实时拉取真实链上净值与持仓；若需查询您的真实账户或启动演习/实盘跟单，请点击右侧按钮连接主地址。
+              当前不展示任何虚假持仓、模拟净值或伪造交易日志。下方三位纯加密铁三角大神（A_2312 均衡底仓、B_7f1e 宏观偏空与 C_15 震荡常青）已直连 Hyperliquid 主网实时拉取真实链上净值与持仓；若需查询您的真实账户或启动演习/实盘跟单，请点击右侧按钮连接主地址。
             </p>
           </div>
           <div className="flex items-center gap-3 shrink-0">
@@ -239,8 +239,8 @@ export function OverviewView({
         </div>
       </section>
 
-      {/* Dual Leaders Real-Time Cards */}
-      <section className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+      {/* Pure Crypto Trio Leaders Real-Time Cards */}
+      <section className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
         {status.leaders.map((leader) => {
           const vEntries = Object.entries(leader.virtualPos);
           const pEntries = Object.entries(leader.pendingDelta);
@@ -291,7 +291,7 @@ export function OverviewView({
                 </button>
               </div>
 
-              <div className="grid grid-cols-2 sm:grid-cols-4 gap-4 pt-3 border-t border-white/8">
+              <div className="grid grid-cols-2 gap-x-4 gap-y-3 pt-3 border-t border-white/8">
                 <div>
                   <div className="text-[11px] text-slate-400">自动配额</div>
                   <div className="text-sm font-semibold font-mono tabular-nums text-white mt-0.5">

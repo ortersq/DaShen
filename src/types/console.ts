@@ -39,6 +39,7 @@ export interface RecentLeaderFill {
 export interface LeaderSnapshot {
   address: string;
   name: string;
+  triWeight?: number;
   dualWeight: number;
   weight: number;
   liveEquity: number | null;

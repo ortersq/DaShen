@@ -195,7 +195,7 @@ export function WalletConfigModal({
             <label className="flex items-center justify-between px-3.5 py-2.5 rounded-lg bg-[#090d14] border border-white/10 cursor-pointer">
               <div>
                 <span className="block text-xs font-medium text-slate-200">跟踪 XYZ 美股合约</span>
-                <span className="block text-[11px] text-slate-400">同步 #7 的 xyz: 美股标的</span>
+                <span className="block text-[11px] text-slate-400">可选：同步合约账户下的 xyz: 标的（三核纯加密模式默认关闭）</span>
               </div>
               <input
                 type="checkbox"

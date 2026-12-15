@@ -30,9 +30,6 @@ export function LogsView({ logs, status }: LogsViewProps) {
       hour12: false,
     });
     const { account } = status;
-    const l15 = status.leaders.find((l) => l.name.includes('15')) ?? status.leaders[0];
-    const l7 = status.leaders.find((l) => l.name.includes('7')) ?? status.leaders[1];
-
     const lines: string[] = [
       '================== HL 自适应跟单台诊断报告 ==================',
       `生成时间: ${now} (UTC+8)`,
@@ -48,8 +45,10 @@ export function LogsView({ logs, status }: LogsViewProps) {
       `推送状态: ${status.notifyEnabled ? '已开启' : '未开启'} (TG: ${status.notifyChannels?.telegram ? '已配' : '未配'}, Webhook: ${status.notifyChannels?.webhook ? '已配' : '未配'})`,
       '',
       '------------------ 大神实时状态 ------------------',
-      `[#15] 净值: ${fmtUsd(l15?.liveEquity)} | 配额: ${(Number(l15?.weight || 0) * 100).toFixed(0)}% | 比例: ${l15?.ratio.toFixed(6)} | 24h净充: ${fmtSignedUsd(l15?.inflow24h, 0)} | 状态: ${l15?.paused ? `暂停(${l15.pauseReason})` : '正常'}`,
-      `[#7]  净值: ${fmtUsd(l7?.liveEquity)} | 配额: ${(Number(l7?.weight || 0) * 100).toFixed(0)}% | 比例: ${l7?.ratio.toFixed(6)} | 24h净充: ${fmtSignedUsd(l7?.inflow24h, 0)} | 状态: ${l7?.onlyReduce ? '仅平不开收尾' : l7?.paused ? `暂停(${l7.pauseReason})` : '正常'}`,
+      ...status.leaders.map(
+        (l) =>
+          `[${l.name}] 净值: ${fmtUsd(l.liveEquity)} | 配额: ${(Number(l.weight || 0) * 100).toFixed(0)}% | 比例: ${l.ratio.toFixed(6)} | 24h净充: ${fmtSignedUsd(l.inflow24h, 0)} | 状态: ${l.onlyReduce ? '仅平不开收尾' : l.paused ? `暂停(${l.pauseReason})` : l.weight <= 0 ? '休眠' : '正常'}`
+      ),
       '',
       '------------------ 最近运行日志 (最新 60 条) ------------------',
       ...logs.slice(-60),

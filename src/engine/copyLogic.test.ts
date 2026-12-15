@@ -1,8 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  A_ADDR,
+  B_ADDR,
+  C_ADDR,
   L15_ADDR,
-  L7_ADDR,
   aggregateBatchFills,
   buildBarkNotifyUrl,
   compute24hNetInflow,
@@ -14,31 +16,81 @@ import {
   sortFillsChronologically,
 } from './copyLogic';
 
-test('determineAutoWeights operates in permanent 100% single leader mode for #15', () => {
+test('determineAutoWeights implements 3-tier hysteresis for Pure Crypto Trio (A/B/C)', () => {
   const emptyState = {
-    virtualPos: { [L15_ADDR]: {} },
-    pendingDelta: { [L15_ADDR]: {} },
-    prevWasDual: false,
-    prevOnlyReduce: { [L15_ADDR]: false },
+    virtualPos: { [A_ADDR]: {}, [B_ADDR]: {}, [C_ADDR]: {} },
+    pendingDelta: { [A_ADDR]: {}, [B_ADDR]: {}, [C_ADDR]: {} },
+    prevTier: 1,
+    prevOnlyReduce: { [A_ADDR]: false, [B_ADDR]: false, [C_ADDR]: false },
   };
 
-  // Below $50 -> standby
+  // Below $50 with no virtualPos -> all 0
   const low = determineAutoWeights(32, emptyState);
-  assert.equal(low.liveWeights[L15_ADDR], 0);
+  assert.equal(low.liveWeights[A_ADDR], 0);
+  assert.equal(low.liveWeights[B_ADDR], 0);
+  assert.equal(low.liveWeights[C_ADDR], 0);
 
-  // Any amount >= $50 -> 100% #15
-  const normal = determineAutoWeights(550, emptyState);
-  assert.equal(normal.liveWeights[L15_ADDR], 1.0);
-  assert.equal(normal.wasDual, false);
+  // $50 ~ $549 -> Tier 1 (100% A)
+  const tier1 = determineAutoWeights(300, emptyState);
+  assert.equal(tier1.tier, 1);
+  assert.equal(tier1.liveWeights[A_ADDR], 1.0);
+  assert.equal(tier1.liveWeights[B_ADDR], 0);
+  assert.equal(tier1.liveWeights[C_ADDR], 0);
+
+  // $550 ~ $849 -> Tier 2 (55% A + 45% B)
+  const tier2 = determineAutoWeights(600, emptyState);
+  assert.equal(tier2.tier, 2);
+  assert.equal(tier2.liveWeights[A_ADDR], 0.55);
+  assert.equal(tier2.liveWeights[B_ADDR], 0.45);
+  assert.equal(tier2.liveWeights[C_ADDR], 0);
+
+  // >= $850 -> Tier 3 (35% A + 35% B + 30% C)
+  const tier3 = determineAutoWeights(1000, emptyState);
+  assert.equal(tier3.tier, 3);
+  assert.equal(tier3.liveWeights[A_ADDR], 0.35);
+  assert.equal(tier3.liveWeights[B_ADDR], 0.35);
+  assert.equal(tier3.liveWeights[C_ADDR], 0.3);
+
+  // Hysteresis: staying in Tier 3 at $760 (>= EXIT_TRI_EQUITY 750)
+  const stayTier3 = determineAutoWeights(760, { ...emptyState, prevTier: 3 });
+  assert.equal(stayTier3.tier, 3);
+  assert.equal(stayTier3.liveWeights[C_ADDR], 0.3);
+
+  // Dropping below $750 from Tier 3 with virtualPos on C -> Tier 2 + C onlyReduce
+  const dropToTier2WithPos = determineAutoWeights(740, {
+    virtualPos: { [A_ADDR]: {}, [B_ADDR]: {}, [C_ADDR]: { BTC: 0.01 } },
+    pendingDelta: { [A_ADDR]: {}, [B_ADDR]: {}, [C_ADDR]: {} },
+    prevTier: 3,
+    prevOnlyReduce: { [A_ADDR]: false, [B_ADDR]: false, [C_ADDR]: false },
+  });
+  assert.equal(dropToTier2WithPos.tier, 2);
+  assert.equal(dropToTier2WithPos.onlyReduce[C_ADDR], true);
+  assert.equal(dropToTier2WithPos.liveWeights[C_ADDR], 0.3);
+
+  // Dropping below $750 with ONLY pendingDelta (no virtualPos) on C -> C clears pendingDelta without onlyReduce lock
+  const dropToTier2DustOnly = determineAutoWeights(740, {
+    virtualPos: { [A_ADDR]: {}, [B_ADDR]: {}, [C_ADDR]: {} },
+    pendingDelta: { [A_ADDR]: {}, [B_ADDR]: {}, [C_ADDR]: { BTC: 0.0001 } },
+    prevTier: 3,
+    prevOnlyReduce: { [A_ADDR]: false, [B_ADDR]: false, [C_ADDR]: false },
+  });
+  assert.equal(dropToTier2DustOnly.tier, 2);
+  assert.equal(dropToTier2DustOnly.onlyReduce[C_ADDR], false);
+  assert.equal(dropToTier2DustOnly.liveWeights[C_ADDR], 0);
+  assert.equal(dropToTier2DustOnly.changed, true);
+
+  // Hysteresis: staying in Tier 2 at $460 (>= EXIT_DUAL_EQUITY 450)
+  const stayTier2 = determineAutoWeights(460, { ...emptyState, prevTier: 2 });
+  assert.equal(stayTier2.tier, 2);
 });
 
 test('computeSafeLeaderRatio caps denominator drop at initEquity / 1.5', () => {
-  const ratioNormal = computeSafeLeaderRatio(1000, 0.7, 140000, 121502);
-  assert.ok(Math.abs(ratioNormal - 700 / 140000) < 1e-12);
+  const ratioNormal = computeSafeLeaderRatio(1000, 0.35, 140000, 126898);
+  assert.ok(Math.abs(ratioNormal - 350 / 140000) < 1e-12);
 
-  // Leader withdraws heavily down to $40k -> floored at 121502 / 1.5 = 81001.333...
-  const ratioFloored = computeSafeLeaderRatio(1000, 0.7, 40000, 121502);
-  assert.ok(Math.abs(ratioFloored - 700 / (121502 / 1.5)) < 1e-12);
+  // Leader withdraws heavily down to $40k -> floored at 126898 / 1.5 = 84598.666...
+  const ratioFloored = computeSafeLeaderRatio(1000, 0.35, 40000, 126898);
+  assert.ok(Math.abs(ratioFloored - 350 / (126898 / 1.5)) < 1e-12);
 });
 
 test('compute24hNetInflow tracks deposits, withdrawals, and external transfers', () => {
@@ -67,11 +119,11 @@ test('v6.3 Fix #3: sortFillsChronologically prevents out-of-order WS+REST fills'
   );
 });
 
-test('v6.3 Fix #2: aggregateBatchFills clears stale same-direction pendingDelta BEFORE computing close delta when blocked', () => {
-  // Blocked (#7 only-reduce or paused), curV = +1.0, stale same-dir pend = +0.2, leader closes full position (-2.0 scaled)
+test('v6.3 Fix #2 & v8.0 VWAP: aggregateBatchFills clears stale pendingDelta and computes vwapPx', () => {
   const res = aggregateBatchFills({
     fills: [
-      { time: 2000, tid: 1, coin: 'BTC', px: 90000, sz: 200, side: 'A', dir: 'Close Long' },
+      { time: 2000, tid: 1, coin: 'BTC', px: 90000, sz: 100, side: 'A', dir: 'Close Long' },
+      { time: 2001, tid: 2, coin: 'BTC', px: 90300, sz: 100, side: 'A', dir: 'Close Long' },
     ],
     ratio: 0.01,
     curV: 1.0,
@@ -80,9 +132,11 @@ test('v6.3 Fix #2: aggregateBatchFills clears stale same-direction pendingDelta 
   });
   assert.equal(res.pendWasCleaned, true);
   assert.equal(res.cleanedPend, 0);
-  // Close delta must cap at -curV (-1.0), NOT -(curV + pend) (-1.2)!
+  // Close delta must cap at -curV (-1.0), NOT -(curV + pend) (-1.2)
   assert.equal(res.batchCloseDelta, -1.0);
   assert.equal(res.totalNewDelta, -1.0);
+  assert.equal(res.vwapPx, 90150);
+  assert.equal(res.lastPx, 90300);
 });
 
 test('aggregateBatchFills handles Long > Short reversal accurately', () => {
@@ -109,12 +163,13 @@ test('aggregateBatchFills handles Long > Short reversal accurately', () => {
   assert.equal(res.batchCloseDelta, -2.0);
   assert.equal(res.batchOpenDelta, -3.0);
   assert.equal(res.totalNewDelta, -5.0);
+  assert.equal(res.vwapPx, 200);
 });
 
 test('v6.3 Fix #1: shouldAdvanceRestPoll advances only when all leaders succeed', () => {
-  assert.equal(shouldAdvanceRestPoll([true, true]), true);
-  assert.equal(shouldAdvanceRestPoll([true, false]), false);
-  assert.equal(shouldAdvanceRestPoll([false, false]), false);
+  assert.equal(shouldAdvanceRestPoll([true, true, true]), true);
+  assert.equal(shouldAdvanceRestPoll([true, false, true]), false);
+  assert.equal(shouldAdvanceRestPoll([false, false, false]), false);
   assert.equal(shouldAdvanceRestPoll([]), false);
 });
 

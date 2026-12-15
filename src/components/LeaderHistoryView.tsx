@@ -75,10 +75,15 @@ export function LeaderHistoryView({ token }: LeaderHistoryViewProps) {
     void fetchTrades(false);
   }, [token, days]);
 
-  // Leaders available
+  // Leaders available (always include all configured leaders from summaries)
   const leadersList = useMemo(() => {
     if (!data) return [];
     const set = new Map<string, string>();
+    for (const summary of Object.values(data.summaries ?? {})) {
+      if (summary?.leaderAddress) {
+        set.set(summary.leaderAddress, summary.leaderName);
+      }
+    }
     for (const t of data.trades) {
       if (!set.has(t.leaderAddress)) {
         set.set(t.leaderAddress, t.leaderName);
@@ -297,7 +302,7 @@ export function LeaderHistoryView({ token }: LeaderHistoryViewProps) {
               </span>
             </div>
             <p className="text-xs text-slate-400 mt-1 leading-relaxed">
-              直连 Hyperliquid L1 主网提取两位跟踪大神（#15 加密全Taker常青树 与 #7 美股7连胜蜕变猎手）的全部真实成交账单。包含每一笔开仓、平仓、成交均价、名义价值、平仓盈亏、手续费、Taker/Maker撮合角色与区块哈希。
+              直连 Hyperliquid L1 主网提取纯加密铁三角三位跟踪大神（A_2312 3.3年均衡王、B_7f1e 宏观偏空核、C_15 震荡常青补丁）的全部真实成交账单。包含每一笔开仓、平仓、成交均价、名义价值、平仓盈亏、手续费、Taker/Maker撮合角色与区块哈希。
             </p>
           </div>
 
@@ -683,9 +688,9 @@ export function LeaderHistoryView({ token }: LeaderHistoryViewProps) {
                           </div>
 
                           {/* Leader */}
-                          <div className="w-32 shrink-0 truncate">
-                            <span className="font-medium text-slate-200">
-                              {t.leaderName.includes('15') ? '#15 常青树' : '#7 蜕变猎手'}
+                          <div className="w-32 shrink-0 truncate pr-2">
+                            <span className="font-medium text-slate-200" title={t.leaderName}>
+                              {t.leaderName}
                             </span>
                           </div>
 
