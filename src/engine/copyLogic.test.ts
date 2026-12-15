@@ -7,10 +7,15 @@ import {
   L15_ADDR,
   aggregateBatchFills,
   buildBarkNotifyUrl,
+  checkAndRecordOpenWave,
   compute24hNetInflow,
   computeSafeLeaderRatio,
   determineAutoWeights,
   floorSize,
+  isTradablePerpCoin,
+  makeFillDedupKey,
+  planFullCloseOnLeaderFlat,
+  prioritizeBatchesForFlush,
   roundHlPrice,
   shouldAdvanceRestPoll,
   sortFillsChronologically,
@@ -164,6 +169,152 @@ test('aggregateBatchFills handles Long > Short reversal accurately', () => {
   assert.equal(res.batchOpenDelta, -3.0);
   assert.equal(res.totalNewDelta, -5.0);
   assert.equal(res.vwapPx, 200);
+});
+
+test('aggregateBatchFills prevents blocked open fill from inflating close avail (no short flip)', () => {
+  const res = aggregateBatchFills({
+    fills: [
+      { time: 4000, tid: 1, coin: 'ETH', px: 3000, sz: 100, side: 'B', dir: 'Open Long' },
+      { time: 4001, tid: 2, coin: 'ETH', px: 3010, sz: 140, side: 'A', dir: 'Close Long' },
+    ],
+    ratio: 0.05,
+    curV: 1.0,
+    pend: 0,
+    blocked: true,
+  });
+  // Must ONLY close existing curV (+1.0), NOT close +5.0 from ignored Open Long!
+  assert.equal(res.hasClose, true);
+  assert.equal(res.batchOpenDelta, 0);
+  assert.equal(res.batchCloseDelta, -1.0);
+  assert.equal(res.totalNewDelta, -1.0);
+  assert.equal(res.skippedPureOpenWhenBlocked, false);
+});
+
+test('aggregateBatchFills handles Liquidation / ADL non-standard dir labels via startPosition + side', () => {
+  const res = aggregateBatchFills({
+    fills: [
+      {
+        time: 5000,
+        tid: 7,
+        coin: 'BTC',
+        px: 88000,
+        sz: 20,
+        side: 'A',
+        dir: 'Liquidated Cross Long',
+        startPosition: 20,
+      },
+    ],
+    ratio: 0.01,
+    curV: 0.2,
+    pend: 0,
+    blocked: true,
+  });
+  assert.equal(res.hasClose, true);
+  assert.equal(res.batchCloseDelta, -0.2);
+  assert.equal(res.batchOpenDelta, 0);
+});
+
+test('makeFillDedupKey isolates identical tids across different leaders and isTradablePerpCoin filters spot/xyz', () => {
+  assert.notEqual(makeFillDedupKey(A_ADDR, 12345), makeFillDedupKey(B_ADDR, 12345));
+  assert.equal(isTradablePerpCoin('BTC', false), true);
+  assert.equal(isTradablePerpCoin('HYPE/USDC', false), false);
+  assert.equal(isTradablePerpCoin('@107', true), false);
+  assert.equal(isTradablePerpCoin('xyz:NVDA', false), false);
+  assert.equal(isTradablePerpCoin('xyz:NVDA', true), true);
+});
+
+test('prioritizeBatchesForFlush orders close-only batches before opens', () => {
+  const batches: [string, any[]][] = [
+    ['L1::ETH', [{ time: 1, tid: 1, coin: 'ETH', px: 3000, sz: 1, side: 'B', dir: 'Open Long' }]],
+    ['L2::SOL', [{ time: 2, tid: 2, coin: 'SOL', px: 200, sz: 1, side: 'A', dir: 'Close Long' }]],
+  ];
+  const sorted = prioritizeBatchesForFlush(batches);
+  assert.equal(sorted[0][0], 'L2::SOL');
+  assert.equal(sorted[1][0], 'L1::ETH');
+});
+
+test('planFullCloseOnLeaderFlat prevents ghost virtualPos on zero on-chain and prevents opposite-sign corruption', () => {
+  // Case 1: on-chain is already 0, even for sub-$10.5 dust -> must skip trade & clean ledger immediately
+  const flatOnchain = planFullCloseOnLeaderFlat({
+    dryRun: false,
+    curV: 0.00005,
+    flooredCurV: 0.00005,
+    onchainSz: 0,
+    totalV: 0.00005,
+    lastPx: 90000, // $4.50 < $10.5
+    minOrderUsd: 10.5,
+    szDecimals: 5,
+  });
+  assert.equal(flatOnchain.action, 'skip_already_flat_onchain');
+
+  // Case 2: Leader A +0.02 Long, Leader B -0.03 Short -> onchain is -0.01 (OPPOSITE sign to curV)
+  const oppSign = planFullCloseOnLeaderFlat({
+    dryRun: false,
+    curV: 0.02,
+    flooredCurV: 0.02,
+    onchainSz: -0.01,
+    totalV: -0.01,
+    lastPx: 90000,
+    minOrderUsd: 10.5,
+    szDecimals: 5,
+  });
+  assert.equal(oppSign.isFullOnchainDust, false);
+  assert.equal(oppSign.canReduce, false);
+  assert.equal(oppSign.closeSz, 0.02);
+
+  // Case 3: User partially closed onchain to 0.005 while virtualPos is 0.02 -> cap closeSz to 0.005
+  const partialOnchain = planFullCloseOnLeaderFlat({
+    dryRun: false,
+    curV: 0.02,
+    flooredCurV: 0.02,
+    onchainSz: 0.005,
+    totalV: 0.02,
+    lastPx: 90000,
+    minOrderUsd: 10.5,
+    szDecimals: 5,
+  });
+  assert.equal(partialOnchain.action, 'execute');
+  assert.equal(partialOnchain.closeSz, 0.005);
+  assert.equal(partialOnchain.canReduce, true);
+});
+
+test('checkAndRecordOpenWave allows full 15 waves and trips only on 16th without mutating lastCoinWave', () => {
+  let timestamps: number[] = [];
+  let lastCoinWave: Record<string, number> = {};
+  for (let i = 1; i <= 15; i++) {
+    const res = checkAndRecordOpenWave({
+      coin: `COIN${i}`,
+      nowSec: 10000 + i,
+      openTimestamps: timestamps,
+      lastCoinWave,
+      maxOpensPerHour: 15,
+    });
+    assert.equal(res.allowed, true);
+    timestamps = res.openTimestamps;
+    lastCoinWave = res.lastCoinWave;
+  }
+  assert.equal(timestamps.length, 15);
+
+  // Same coin within 180s should NOT count as a new wave -> still allowed
+  const sameWave = checkAndRecordOpenWave({
+    coin: 'COIN15',
+    nowSec: 10050,
+    openTimestamps: timestamps,
+    lastCoinWave,
+    maxOpensPerHour: 15,
+  });
+  assert.equal(sameWave.allowed, true);
+
+  // 16th distinct wave -> must block AND leave COIN16 out of lastCoinWave
+  const sixteenth = checkAndRecordOpenWave({
+    coin: 'COIN16',
+    nowSec: 10060,
+    openTimestamps: timestamps,
+    lastCoinWave,
+    maxOpensPerHour: 15,
+  });
+  assert.equal(sixteenth.allowed, false);
+  assert.equal(sixteenth.lastCoinWave['COIN16'], undefined);
 });
 
 test('v6.3 Fix #1: shouldAdvanceRestPoll advances only when all leaders succeed', () => {

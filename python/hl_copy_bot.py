@@ -109,6 +109,10 @@ buffer_first_arrival = {}
 buffer_last_arrival = {}
 recent_logs = deque(maxlen=150)
 leverage_set_coins = set()
+coin_max_leverage = {}
+last_meta_refresh_ts = 0.0
+state_epoch = 0
+last_orphan_close_retry = {}
 notify_cooldown = {}
 shutdown_requested = False
 
@@ -292,15 +296,54 @@ def is_open_blocked(addr):
         )
 
 
+def refresh_coin_meta_cache(force=False):
+    global last_meta_refresh_ts
+    now_s = time.time()
+    if not force and (now_s - last_meta_refresh_ts < 60.0):
+        return
+    last_meta_refresh_ts = now_s
+    try:
+        m = info.meta()
+        for item in (m or {}).get("universe", []):
+            name = item.get("name")
+            ml = item.get("maxLeverage")
+            if name and isinstance(ml, (int, float)) and ml > 0:
+                coin_max_leverage[name] = int(ml)
+            if name and "szDecimals" in item and hasattr(info, "name_to_coin"):
+                try:
+                    info.asset_to_sz_decimals[info.name_to_asset(name)] = int(item["szDecimals"])
+                except Exception:
+                    pass
+        if FOLLOW_XYZ:
+            try:
+                xm = info.meta(dex="xyz")
+                for item in (xm or {}).get("universe", []):
+                    name = item.get("name")
+                    ml = item.get("maxLeverage")
+                    if name and isinstance(ml, (int, float)) and ml > 0:
+                        coin_max_leverage[name] = int(ml)
+            except Exception:
+                pass
+    except Exception:
+        pass
+
+
 def floor_size_checked(coin, raw_sz):
     try:
         asset = info.name_to_asset(coin)
         sz_dec = info.asset_to_sz_decimals[asset]
         factor = 10 ** sz_dec
-        return math.floor(abs(raw_sz) * factor) / factor, True
-    except Exception as e:
-        log_msg(f"⚠️ 无法获取 {coin} 精度(可能暂不支持该品种): {e}")
-        return 0.0, False
+        return math.floor(abs(raw_sz) * factor) / factor, sz_dec, True
+    except Exception:
+        refresh_coin_meta_cache()
+        try:
+            asset = info.name_to_asset(coin)
+            sz_dec = info.asset_to_sz_decimals[asset]
+            factor = 10 ** sz_dec
+            return math.floor(abs(raw_sz) * factor) / factor, sz_dec, True
+        except Exception as e:
+            log_msg(f"⚠️ 无法获取 {coin} 精度(可能暂不支持该品种): {e}")
+            return 0.0, 2, False
 
 
 def round_hl_price(coin, raw_px):
@@ -595,16 +638,19 @@ def refresh_dynamic_ratios_and_guards(my_eq):
                     live_ratios[addr] = 0.0
                 continue
 
-            if live_eq < LEADER_MIN_EQUITY:
-                with state_lock:
-                    leader_live_equities[addr] = live_eq
-                    leader_auto_paused[addr] = True
-                    leader_pause_reason[addr] = f"净值跌破 ${LEADER_MIN_EQUITY:,.0f}"
-                log_msg(f"⚠️ [{cfg['name']}] 净值降至 ${live_eq:,.0f}，自动暂停跟其新开仓")
-                continue
-
             safe_leader_eq = max(live_eq, cfg["init_equity"] / MAX_RATIO_MULT)
             new_ratio = (my_eq * w) / safe_leader_eq
+
+            if live_eq < LEADER_MIN_EQUITY:
+                with state_lock:
+                    was_paused = leader_auto_paused[addr]
+                    leader_live_equities[addr] = live_eq
+                    live_ratios[addr] = new_ratio
+                    leader_auto_paused[addr] = True
+                    leader_pause_reason[addr] = f"净值跌破 ${LEADER_MIN_EQUITY:,.0f}"
+                if not was_paused:
+                    log_msg(f"⚠️ [{cfg['name']}] 净值降至 ${live_eq:,.0f}，自动暂停跟其新开仓")
+                continue
 
             events = hl_post({"type": "userNonFundingLedgerUpdates", "user": addr, "startTime": day_ago_ms}) or []
             net_inflow_24h = 0.0
@@ -651,12 +697,13 @@ def execute_trade(coin, is_buy, sz, ref_px=0.0, allow_reduce_close=False, vwap_r
     with trade_lock:
         try:
             if coin not in leverage_set_coins:
+                target_lev = max(1, min(MAX_ORDER_LEVERAGE, coin_max_leverage.get(coin, MAX_ORDER_LEVERAGE)))
                 try:
-                    exchange.update_leverage(MAX_ORDER_LEVERAGE, coin, is_cross=True)
+                    exchange.update_leverage(target_lev, coin, is_cross=True)
                     leverage_set_coins.add(coin)
                 except Exception:
                     try:
-                        exchange.update_leverage(MAX_ORDER_LEVERAGE, coin, is_cross=False)
+                        exchange.update_leverage(target_lev, coin, is_cross=False)
                         leverage_set_coins.add(coin)
                     except Exception:
                         pass
@@ -717,7 +764,10 @@ def execute_trade(coin, is_buy, sz, ref_px=0.0, allow_reduce_close=False, vwap_r
 
 
 def emergency_close_all_positions():
+    global state_epoch
     log_msg("🚨 [手动操作] 触发一键全平所有仓位！")
+    with state_lock:
+        state_epoch += 1
     with buf_lock:
         fill_buffer.clear()
         buffer_first_arrival.clear()
@@ -755,12 +805,27 @@ def emergency_close_all_positions():
             continue
         execute_trade(c, is_buy, abs(szi), ref_px=mid_px, allow_reduce_close=True)
 
+    refresh_my_snapshot()
+    with cache_lock:
+        remaining = {p["coin"] for p in cached_account_snapshot.get("positions", []) if abs(float(p["szi"])) >= 1e-9}
+
     with state_lock:
         for a in LEADERS:
-            state["virtual_pos"][a] = {}
-            state["pending_delta"][a] = {}
+            if not remaining:
+                state["virtual_pos"][a] = {}
+                state["pending_delta"][a] = {}
+            else:
+                for c in list(state["virtual_pos"][a].keys()):
+                    if c not in remaining:
+                        state["virtual_pos"][a].pop(c, None)
+                        state["pending_delta"][a].pop(c, None)
     save_state()
-    refresh_my_snapshot()
+    if remaining:
+        log_msg(f"‼️ [紧急全平警告] 以下仓位未能立即全平，请手动核查链上持仓: {sorted(remaining)}")
+
+
+def make_fill_dedup_key(leader, tid):
+    return f"{leader.lower()}:{str(tid)}"
 
 
 def ingest_fill(leader, fill):
@@ -769,21 +834,22 @@ def ingest_fill(leader, fill):
         return
     if int(fill.get("time", 0)) < MIN_SESSION_INGEST_MS:
         return
+    coin = fill.get("coin", "")
+    if not coin or coin.startswith("@") or "/" in coin:
+        return
+    if not FOLLOW_XYZ and ":" in coin:
+        return
 
+    dedup_key = make_fill_dedup_key(leader, tid)
     now_s = time.time()
     with state_lock:
-        if tid in state["processed_tids"]:
+        if dedup_key in state["processed_tids"]:
             return
 
     with buf_lock:
-        if tid in seen_tids:
+        if dedup_key in seen_tids:
             return
-        seen_tids[tid] = now_s
-        coin = fill.get("coin", "")
-        if coin.startswith("@") or "/" in coin:
-            return
-        if not FOLLOW_XYZ and ":" in coin:
-            return
+        seen_tids[dedup_key] = now_s
 
         key = (leader, coin)
         fill_buffer[key].append(fill)
@@ -792,13 +858,60 @@ def ingest_fill(leader, fill):
         buffer_last_arrival[key] = now_s
 
 
-def _mark_fills_processed(fills):
+def _mark_fills_processed(leader, fills):
     now_ms = int(time.time() * 1000)
     with state_lock:
         for f in fills:
             tid = str(f.get("tid", ""))
             if tid:
-                state["processed_tids"][tid] = now_ms
+                state["processed_tids"][make_fill_dedup_key(leader, tid)] = now_ms
+
+
+def _is_close_only_batch(fills):
+    if not fills:
+        return False
+    saw_close = False
+    for f in fills:
+        d = f.get("dir", "")
+        if "Open" in d or ">" in d:
+            return False
+        if "Close" in d:
+            saw_close = True
+    return saw_close
+
+
+def _plan_full_close(cur_v, floored_cur_v, onchain_sz, total_v, last_px, sz_dec):
+    if not DRY_RUN and onchain_sz is not None and abs(onchain_sz) < 1e-8:
+        return "skip_already_flat_onchain", 0.0, False
+
+    close_sz = floored_cur_v
+    same_sign_onchain = (onchain_sz is not None) and (cur_v * onchain_sz > 0)
+    is_full_onchain_dust = (
+        same_sign_onchain
+        and abs(onchain_sz) > 0
+        and (abs(abs(onchain_sz) - close_sz) / max(abs(onchain_sz), 1e-9) < 1e-4 or abs(onchain_sz) <= close_sz)
+    )
+
+    if not DRY_RUN and same_sign_onchain and abs(onchain_sz) < close_sz:
+        factor = 10 ** sz_dec
+        floored_oc = math.floor(abs(onchain_sz) * factor) / factor
+        close_sz = abs(onchain_sz) if (is_full_onchain_dust and floored_oc * last_px < MIN_ORDER_USD) else floored_oc
+
+    if close_sz <= 0:
+        if is_full_onchain_dust:
+            return "execute", abs(onchain_sz), True
+        return "defer_dust", 0.0, False
+
+    is_buy = (cur_v < 0)
+    signed_close = close_sz if is_buy else -close_sz
+    after_close_v = total_v + signed_close
+    can_reduce = is_full_onchain_dust or (
+        (abs(after_close_v) < abs(total_v) - 1e-10)
+        and ((total_v * after_close_v >= -1e-12) or abs(after_close_v) < 1e-8)
+    )
+    if DRY_RUN or close_sz * last_px >= MIN_ORDER_USD or is_full_onchain_dust:
+        return "execute", close_sz, can_reduce
+    return "defer_dust", close_sz, False
 
 
 def flush_batch_buffer():
@@ -821,12 +934,23 @@ def flush_batch_buffer():
     if not ready_batches:
         return
 
+    with state_lock:
+        flush_epoch = state_epoch
+
+    sorted_batches = sorted(
+        ready_batches.items(),
+        key=lambda item: 0 if _is_close_only_batch(item[1]) else 1
+    )
+
     state_dirty = False
     did_trade = False
     batch_added_ntl = 0.0
 
     try:
-        for (leader, coin), fills in ready_batches.items():
+        for (leader, coin), fills in sorted_batches:
+            with state_lock:
+                if state_epoch != flush_epoch:
+                    break
             try:
                 fills.sort(key=lambda x: (int(x.get("time", 0)), int(x.get("tid", 0) or 0)))
 
@@ -837,7 +961,7 @@ def flush_batch_buffer():
                     pend = state["pending_delta"][leader].get(coin, 0.0)
 
                 if ratio <= 0 and abs(cur_v) < 1e-8 and abs(pend) < 1e-8:
-                    _mark_fills_processed(fills)
+                    _mark_fills_processed(leader, fills)
                     state_dirty = True
                     continue
 
@@ -851,11 +975,13 @@ def flush_batch_buffer():
                         total_sz_in_batch += s
                         total_usd_in_batch += p * s
                         last_px = p
+                    elif p > 0:
+                        last_px = p
 
                 vwap_px = (total_usd_in_batch / total_sz_in_batch) if total_sz_in_batch > 0 else last_px
                 if last_px <= 0:
                     log_msg(f"⚠️ [{name}] {coin} 批次无有效价格，跳过本批")
-                    _mark_fills_processed(fills)
+                    _mark_fills_processed(leader, fills)
                     state_dirty = True
                     continue
 
@@ -867,17 +993,23 @@ def flush_batch_buffer():
                     state_dirty = True
 
                 has_close = False
+                saw_blocked_open = False
                 batch_open_delta = 0.0
                 batch_close_delta = 0.0
 
                 for f in fills:
                     sz = float(f.get("sz", 0))
+                    if sz <= 0:
+                        continue
                     side = f.get("side", "")
                     direction = f.get("dir", "")
                     s_delta = (sz * ratio) if side == "B" else -(sz * ratio)
 
                     if "Open" in direction:
-                        batch_open_delta += s_delta
+                        if blocked:
+                            saw_blocked_open = True
+                        else:
+                            batch_open_delta += s_delta
                     elif "Close" in direction:
                         has_close = True
                         avail = cur_v + pend + batch_open_delta + batch_close_delta
@@ -893,24 +1025,61 @@ def flush_batch_buffer():
                         if "Long > Short" in direction:
                             if avail > 0:
                                 batch_close_delta += max(-(start_pos * ratio), -avail)
-                            batch_open_delta -= open_part * ratio
+                            if open_part > 0:
+                                if blocked:
+                                    saw_blocked_open = True
+                                else:
+                                    batch_open_delta -= open_part * ratio
                         else:
                             if avail < 0:
                                 batch_close_delta += min((start_pos * ratio), -avail)
-                            batch_open_delta += open_part * ratio
+                            if open_part > 0:
+                                if blocked:
+                                    saw_blocked_open = True
+                                else:
+                                    batch_open_delta += open_part * ratio
+                    elif f.get("startPosition") is not None and "settlement" not in direction.lower():
+                        signed_start = float(f.get("startPosition", 0))
+                        avail = cur_v + pend + batch_open_delta + batch_close_delta
+                        if side == "A" and signed_start > 0:
+                            has_close = True
+                            close_part = min(sz, signed_start)
+                            open_part = max(sz - signed_start, 0.0)
+                            if avail > 0:
+                                batch_close_delta += max(-(close_part * ratio), -avail)
+                            if open_part > 0:
+                                if blocked:
+                                    saw_blocked_open = True
+                                else:
+                                    batch_open_delta -= open_part * ratio
+                        elif side == "B" and signed_start < 0:
+                            has_close = True
+                            close_part = min(sz, abs(signed_start))
+                            open_part = max(sz - abs(signed_start), 0.0)
+                            if avail < 0:
+                                batch_close_delta += min((close_part * ratio), -avail)
+                            if open_part > 0:
+                                if blocked:
+                                    saw_blocked_open = True
+                                else:
+                                    batch_open_delta += open_part * ratio
+                        elif side in {"B", "A"}:
+                            if blocked:
+                                saw_blocked_open = True
+                            else:
+                                batch_open_delta += s_delta
 
-                if blocked and abs(batch_open_delta) > 1e-9:
-                    if abs(batch_close_delta) < 1e-9:
-                        log_msg(f"⏸️ [{name}] 保护暂停/收尾中，跳过纯新开仓 {coin}")
-                        _mark_fills_processed(fills)
-                        state_dirty = True
-                        continue
+                if blocked and saw_blocked_open and not has_close and abs(batch_close_delta) < 1e-9:
+                    log_msg(f"⏸️ [{name}] 保护暂停/收尾中，跳过纯新开仓 {coin}")
+                    _mark_fills_processed(leader, fills)
+                    state_dirty = True
+                    continue
+                if blocked and saw_blocked_open:
                     log_msg(f"⏸️ [{name}] 保护暂停/收尾中，拦截 {coin} 新开仓，仅执行平仓部分 {batch_close_delta:+.6f}")
-                    batch_open_delta = 0.0
 
                 total_new_delta = batch_open_delta + batch_close_delta
                 if abs(total_new_delta) < 1e-9 and not has_close:
-                    _mark_fills_processed(fills)
+                    _mark_fills_processed(leader, fills)
                     state_dirty = True
                     continue
 
@@ -918,50 +1087,61 @@ def flush_batch_buffer():
 
                 if has_close and abs(cur_v) > 1e-8 and abs(batch_open_delta) < 1e-9:
                     leader_rem = get_live_pos_safe(leader, coin)
+                    with state_lock:
+                        if state_epoch != flush_epoch:
+                            break
                     if leader_rem is not None and abs(leader_rem) == 0.0:
-                        close_sz, supported = floor_size_checked(coin, abs(cur_v))
-                        if not supported or close_sz <= 0:
-                            _mark_fills_processed(fills)
+                        floored_cur_v, sz_dec, supported = floor_size_checked(coin, abs(cur_v))
+                        if not supported:
+                            _mark_fills_processed(leader, fills)
                             state_dirty = True
                             continue
-                        is_buy = (cur_v < 0)
                         onchain_sz = get_live_pos_safe(MASTER_ADDRESS, coin)
                         with state_lock:
+                            if state_epoch != flush_epoch:
+                                break
                             total_v = sum(state["virtual_pos"][a].get(coin, 0.0) for a in LEADERS)
 
-                        is_full_onchain_dust = (
-                            onchain_sz is not None
-                            and abs(onchain_sz) > 0
-                            and (abs(abs(onchain_sz) - close_sz) / max(abs(onchain_sz), 1e-9) < 1e-4 or abs(onchain_sz) <= close_sz)
+                        action, close_sz, can_reduce = _plan_full_close(
+                            cur_v, floored_cur_v, onchain_sz, total_v, last_px, sz_dec
                         )
-                        if is_full_onchain_dust and close_sz * last_px < MIN_ORDER_USD:
-                            close_sz = abs(onchain_sz)
 
-                        signed_close = close_sz if is_buy else -close_sz
-                        after_close_v = total_v + signed_close
-                        can_reduce = is_full_onchain_dust or ((abs(after_close_v) < abs(total_v) - 1e-10) and ((total_v * after_close_v >= -1e-12) or abs(after_close_v) < 1e-8))
+                        if action == "skip_already_flat_onchain":
+                            log_msg(f"   🧹 [{name}] 链上已无 {coin} 持仓，直接清理名下账本残留")
+                            with state_lock:
+                                state["virtual_pos"][leader].pop(coin, None)
+                                state["pending_delta"][leader].pop(coin, None)
+                            _mark_fills_processed(leader, fills)
+                            save_state()
+                            state_dirty = False
+                            continue
 
-                        if DRY_RUN or close_sz * last_px >= MIN_ORDER_USD or is_full_onchain_dust:
+                        if action == "execute":
+                            is_buy = (cur_v < 0)
                             log_msg(f"   🧹 大神已清仓 {coin}，全平名下残留 {close_sz}")
                             filled = execute_trade(coin, is_buy, close_sz, ref_px=last_px, allow_reduce_close=can_reduce, vwap_ref=vwap_px)
-                            onchain_already_zero = (onchain_sz is not None and abs(onchain_sz) == 0)
-                            if filled > 0 or (not DRY_RUN and onchain_already_zero):
+                            with state_lock:
+                                if state_epoch != flush_epoch:
+                                    break
+                            post_onchain = get_live_pos_safe(MASTER_ADDRESS, coin) if (filled == 0 and not DRY_RUN) else onchain_sz
+                            onchain_already_zero = (not DRY_RUN and post_onchain is not None and abs(post_onchain) < 1e-8)
+                            if filled > 0 or onchain_already_zero:
                                 with state_lock:
                                     state["virtual_pos"][leader].pop(coin, None)
                                     state["pending_delta"][leader].pop(coin, None)
-                                _mark_fills_processed(fills)
+                                _mark_fills_processed(leader, fills)
                                 save_state()
                                 state_dirty = False
                                 did_trade = True
                             else:
                                 with state_lock:
                                     state["pending_delta"][leader][coin] = round(-cur_v, 8)
-                                _mark_fills_processed(fills)
+                                _mark_fills_processed(leader, fills)
                                 state_dirty = True
                         else:
                             with state_lock:
                                 state["pending_delta"][leader][coin] = round(-cur_v, 8)
-                            _mark_fills_processed(fills)
+                            _mark_fills_processed(leader, fills)
                             state_dirty = True
                         continue
 
@@ -970,9 +1150,9 @@ def flush_batch_buffer():
                 new_v_total = base_v + total_new_delta
                 is_increasing_risk = (abs(batch_open_delta) > 1e-9) or (abs(new_v_total) > abs(base_v) + 1e-9)
 
-                exec_sz, supported = floor_size_checked(coin, abs(new_pend))
+                exec_sz, _, supported = floor_size_checked(coin, abs(new_pend))
                 if not supported:
-                    _mark_fills_processed(fills)
+                    _mark_fills_processed(leader, fills)
                     state_dirty = True
                     continue
 
@@ -983,7 +1163,7 @@ def flush_batch_buffer():
                             state["pending_delta"][leader].pop(coin, None)
                         else:
                             state["pending_delta"][leader][coin] = round(new_pend, 8)
-                    _mark_fills_processed(fills)
+                    _mark_fills_processed(leader, fills)
                     state_dirty = True
                     if abs(new_pend) >= 1e-8:
                         log_msg(f"   💧 [蓄水池攒单] 累计待执行 {new_pend:+.6f} (约 ${abs(new_pend)*last_px:.2f} < $10.5 或不足最小手数)，继续蓄水等待合并")
@@ -994,32 +1174,34 @@ def flush_batch_buffer():
                         snap_age = time.time() - cached_account_snapshot.get("updated_ts", 0)
                         my_eq = cached_account_snapshot["equity"]
                         my_ntl = cached_account_snapshot["notional"]
-                    if snap_age > 3.0:
+                    if did_trade or snap_age > 3.0:
                         my_eq, my_ntl = refresh_my_snapshot()
                         batch_added_ntl = 0.0
 
                     if my_eq > 0 and notional > my_eq * MAX_SINGLE_ORDER_MULT:
                         log_msg(f"   🚨 [单笔金额锁] {coin} 金额 ${notional:,.0f} 超出净值 {MAX_SINGLE_ORDER_MULT}x，已拦截！")
-                        _mark_fills_processed(fills)
+                        _mark_fills_processed(leader, fills)
                         state_dirty = True
                         continue
 
                     if my_eq > 0 and ((my_ntl + batch_added_ntl + notional) / my_eq) > MAX_ACCOUNT_LEVERAGE:
                         log_msg(f"   🛡️ [总杠杆封顶] 账户总敞口将超 {MAX_ACCOUNT_LEVERAGE}x，拦截新增 {coin} 开仓")
-                        _mark_fills_processed(fills)
+                        _mark_fills_processed(leader, fills)
                         state_dirty = True
                         continue
 
                     now_s_open = time.time()
                     with state_lock:
-                        last_c_wave = state.setdefault("last_coin_wave", {}).get(coin, 0.0)
-                        if now_s_open - last_c_wave > 180.0:
-                            state["open_wave_timestamps"].append(now_s_open)
-                            state["last_coin_wave"][coin] = now_s_open
-
-                        ots = [t for t in state["open_wave_timestamps"] if now_s_open - t <= 3600]
+                        ots = [t for t in state.get("open_wave_timestamps", []) if now_s_open - t <= 3600]
+                        lcw = {k: t for k, t in state.get("last_coin_wave", {}).items() if now_s_open - t <= 3600}
+                        last_c_wave = lcw.get(coin, 0.0)
+                        is_new_wave = (now_s_open - last_c_wave > 180.0)
+                        hit_limit = is_new_wave and (len(ots) >= MAX_OPEN_WAVES_PER_HOUR)
+                        if not hit_limit and is_new_wave:
+                            ots.append(now_s_open)
+                            lcw[coin] = now_s_open
                         state["open_wave_timestamps"] = ots
-                        hit_limit = len(ots) >= MAX_OPEN_WAVES_PER_HOUR
+                        state["last_coin_wave"] = lcw
                         if hit_limit:
                             global_manual_pause = True
                             global_pause_reason = f"1h独立建仓波次达{MAX_OPEN_WAVES_PER_HOUR}次熔断"
@@ -1027,7 +1209,7 @@ def flush_batch_buffer():
                             state["global_pause_reason"] = global_pause_reason
 
                     if hit_limit:
-                        _mark_fills_processed(fills)
+                        _mark_fills_processed(leader, fills)
                         save_state()
                         state_dirty = False
                         log_msg(f"   🚨 [波次死循环熔断] 1小时内独立建仓波次已达 {MAX_OPEN_WAVES_PER_HOUR} 次！已自动全局暂停新开仓，请排查！")
@@ -1041,6 +1223,9 @@ def flush_batch_buffer():
                 can_reduce = (abs(after_try_v) < abs(total_v) - 1e-10) and ((total_v * after_try_v >= -1e-12) or abs(after_try_v) < 1e-8)
 
                 filled_sz = execute_trade(coin, is_buy, exec_sz, ref_px=last_px, allow_reduce_close=can_reduce, vwap_ref=vwap_px)
+                with state_lock:
+                    if state_epoch != flush_epoch:
+                        break
                 if filled_sz > 0:
                     signed_filled = filled_sz if is_buy else -filled_sz
                     with state_lock:
@@ -1056,7 +1241,7 @@ def flush_batch_buffer():
                             state["pending_delta"][leader][coin] = round(rem_pend, 8)
                         if is_increasing_risk:
                             batch_added_ntl += filled_sz * last_px
-                    _mark_fills_processed(fills)
+                    _mark_fills_processed(leader, fills)
                     save_state()
                     state_dirty = False
                     did_trade = True
@@ -1064,16 +1249,99 @@ def flush_batch_buffer():
                     if not is_increasing_risk:
                         with state_lock:
                             state["pending_delta"][leader][coin] = round(new_pend, 8)
-                    _mark_fills_processed(fills)
+                    _mark_fills_processed(leader, fills)
                     state_dirty = True
 
             except Exception as e:
                 log_msg(f"‼️ 处理 [{coin}] 批次异常(已保护其余币种): {type(e).__name__}: {e}")
     finally:
-        if state_dirty:
+        with state_lock:
+            same_epoch = (state_epoch == flush_epoch)
+        if state_dirty and same_epoch:
             save_state()
-        if did_trade:
+        if did_trade and same_epoch:
             refresh_my_snapshot()
+
+
+def retry_orphan_pending_closes():
+    now_s = time.time()
+    with state_lock:
+        retry_epoch = state_epoch
+        candidates = []
+        for leader in LEADERS:
+            for coin, pend in list(state["pending_delta"].get(leader, {}).items()):
+                cur_v = state["virtual_pos"].get(leader, {}).get(coin, 0.0)
+                if abs(cur_v) < 1e-8 or cur_v * pend >= 0:
+                    continue
+                if abs(cur_v + pend) > 1e-6 and not leader_only_reduce.get(leader, False):
+                    continue
+                candidates.append((leader, coin, cur_v))
+
+    dirty = False
+    did_trade = False
+    for leader, coin, cur_v in candidates:
+        with state_lock:
+            if state_epoch != retry_epoch:
+                return
+        retry_key = (leader, coin)
+        if now_s - last_orphan_close_retry.get(retry_key, 0.0) < 15.0:
+            continue
+        with buf_lock:
+            if retry_key in fill_buffer:
+                continue
+
+        leader_rem = get_live_pos_safe(leader, coin)
+        if leader_rem is None or abs(leader_rem) > 0:
+            continue
+
+        last_orphan_close_retry[retry_key] = now_s
+        floored_cur_v, sz_dec, supported = floor_size_checked(coin, abs(cur_v))
+        if not supported:
+            continue
+
+        dex = coin.split(":")[0] if ":" in coin else ""
+        try:
+            mids = (info.all_mids(dex=dex) if dex else info.all_mids()) or {}
+            mid_px = float(mids.get(coin, 0))
+        except Exception:
+            mid_px = 0.0
+        if mid_px <= 0:
+            continue
+
+        onchain_sz = get_live_pos_safe(MASTER_ADDRESS, coin)
+        with state_lock:
+            if state_epoch != retry_epoch:
+                return
+            total_v = sum(state["virtual_pos"][a].get(coin, 0.0) for a in LEADERS)
+
+        action, close_sz, can_reduce = _plan_full_close(
+            cur_v, floored_cur_v, onchain_sz, total_v, mid_px, sz_dec
+        )
+        if action == "skip_already_flat_onchain":
+            with state_lock:
+                state["virtual_pos"][leader].pop(coin, None)
+                state["pending_delta"][leader].pop(coin, None)
+            dirty = True
+            log_msg(f"   🧹 [残留清理] {coin} 链上已平仓，自动清理虚拟账本")
+        elif action == "execute":
+            is_buy = (cur_v < 0)
+            log_msg(f"   🧹 [自动补平] 大神已清仓 {coin}，自动补单全平残留 {close_sz}")
+            filled = execute_trade(coin, is_buy, close_sz, ref_px=mid_px, allow_reduce_close=can_reduce)
+            if filled > 0:
+                with state_lock:
+                    if state_epoch != retry_epoch:
+                        return
+                    state["virtual_pos"][leader].pop(coin, None)
+                    state["pending_delta"][leader].pop(coin, None)
+                dirty = True
+                did_trade = True
+
+    with state_lock:
+        same_epoch = (state_epoch == retry_epoch)
+    if dirty and same_epoch:
+        save_state()
+    if did_trade and same_epoch:
+        refresh_my_snapshot()
 
 
 def reconcile_on_startup():
@@ -1460,7 +1728,10 @@ class DashboardHandler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         global global_manual_pause, global_pause_reason
-        length = int(self.headers.get("Content-Length", 0))
+        try:
+            length = max(0, min(65536, int(self.headers.get("Content-Length", 0))))
+        except Exception:
+            length = 0
         raw = self.rfile.read(length) if length > 0 else b"{}"
         try:
             body = json.loads(raw.decode("utf-8"))
@@ -1554,6 +1825,7 @@ def validate_and_init_clients():
             sys.exit(1)
         info = Info(constants.MAINNET_API_URL, skip_ws=False)
         exchange = Exchange(agent_wallet, constants.MAINNET_API_URL, account_address=MASTER_ADDRESS)
+    refresh_coin_meta_cache(force=True)
 
 
 def make_ws_cb(leader):
@@ -1626,6 +1898,7 @@ if __name__ == "__main__":
                 if all_polls_ok:
                     with state_lock:
                         state["last_rest_poll"] = now_ms
+                retry_orphan_pending_closes()
                 last_poll_tick = now_s
 
                 if now_s - last_poll_save >= 60:
@@ -1641,6 +1914,7 @@ if __name__ == "__main__":
                     for k in [k for k, t in state["processed_tids"].items() if t < cutoff_ms]:
                         state["processed_tids"].pop(k, None)
                     state["open_wave_timestamps"] = [t for t in state["open_wave_timestamps"] if now_s - t <= 3600]
+                    state["last_coin_wave"] = {k: t for k, t in state.get("last_coin_wave", {}).items() if now_s - t <= 3600}
                 last_tid_clean = now_s
 
             if now_s - last_ratio_refresh >= 120:

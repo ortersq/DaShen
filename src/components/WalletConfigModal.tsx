@@ -1,4 +1,4 @@
-import { useState, type FormEvent } from 'react';
+import { useEffect, useState, type FormEvent } from 'react';
 import { X } from 'lucide-react';
 import type { ConsoleStatus } from '../types/console';
 
@@ -25,7 +25,17 @@ export function WalletConfigModal({
   const [tgBotToken, setTgBotToken] = useState('');
   const [tgChatId, setTgChatId] = useState('');
   const [error, setError] = useState('');
+  const [testSuccess, setTestSuccess] = useState('');
   const [saving, setSaving] = useState(false);
+
+  useEffect(() => {
+    if (!open) return;
+    setMasterAddress(status.masterAddress || '');
+    setDryRun(status.dryRun);
+    setFollowXyz(status.followXyz);
+    setError('');
+    setTestSuccess('');
+  }, [open, status.masterAddress, status.dryRun, status.followXyz]);
 
   if (!open) return null;
 
@@ -254,10 +264,11 @@ export function WalletConfigModal({
                 type="button"
                 onClick={async () => {
                   setError('');
+                  setTestSuccess('');
                   try {
                     // Update settings first if user typed them
                     if (notifyWebhookUrl.trim() || tgBotToken.trim() || tgChatId.trim()) {
-                      await fetch('/api/config/settings', {
+                      const setRes = await fetch('/api/config/settings', {
                         method: 'POST',
                         headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
                         body: JSON.stringify({
@@ -266,6 +277,11 @@ export function WalletConfigModal({
                           ...(tgChatId.trim() ? { tgChatId: tgChatId.trim() } : {}),
                         }),
                       });
+                      const setJson = (await setRes.json()) as { error?: string };
+                      if (!setRes.ok) {
+                        setError(setJson.error ?? '保存推送参数失败');
+                        return;
+                      }
                     }
                     const res = await fetch('/api/notify/test', {
                       method: 'POST',
@@ -275,7 +291,7 @@ export function WalletConfigModal({
                     if (!res.ok) {
                       setError(d.error ?? '测试推送失败，请核对 Token 和 Chat ID');
                     } else {
-                      alert(`✅ 测试消息已成功发出！\n${d.message || '请查看你的手机通知'}`);
+                      setTestSuccess(`测试消息已成功发出（${d.message || '请查看手机通知'}）`);
                     }
                   } catch (err) {
                     setError('发送测试推送失败: ' + String(err));
@@ -287,6 +303,12 @@ export function WalletConfigModal({
               </button>
             </div>
           </div>
+
+          {testSuccess && (
+            <p role="status" className="text-xs text-emerald-400">
+              {testSuccess}
+            </p>
+          )}
 
           {error && (
             <p role="alert" className="text-xs text-red-400">

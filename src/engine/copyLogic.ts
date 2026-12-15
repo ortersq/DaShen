@@ -291,6 +291,16 @@ export interface BatchAggregationResult {
   skippedPureOpenWhenBlocked: boolean;
 }
 
+export function makeFillDedupKey(leader: string, tid: string | number): string {
+  return `${leader.toLowerCase()}:${String(tid)}`;
+}
+
+export function isTradablePerpCoin(coin: string, followXyz: boolean): boolean {
+  if (!coin || coin.startsWith('@') || coin.includes('/')) return false;
+  if (!followXyz && coin.includes(':')) return false;
+  return true;
+}
+
 export function aggregateBatchFills(input: BatchAggregationInput): BatchAggregationResult {
   const sortedFills = sortFillsChronologically(input.fills);
   let totalSzInBatch = 0;
@@ -309,7 +319,7 @@ export function aggregateBatchFills(input: BatchAggregationInput): BatchAggregat
   }
   const vwapPx = totalSzInBatch > 0 ? totalUsdInBatch / totalSzInBatch : lastPx;
 
-  // v6.3 Fix #2: clear stale same-direction pending_delta BEFORE computing batch_close_delta
+  // Clear stale same-direction pending_delta BEFORE computing batch_close_delta when blocked
   let cleanedPend = input.pend;
   let pendWasCleaned = false;
   if (input.blocked && ((input.curV === 0 && Math.abs(cleanedPend) > 0) || input.curV * cleanedPend > 0)) {
@@ -318,17 +328,23 @@ export function aggregateBatchFills(input: BatchAggregationInput): BatchAggregat
   }
 
   let hasClose = false;
+  let sawBlockedOpen = false;
   let batchOpenDelta = 0;
   let batchCloseDelta = 0;
 
   for (const f of sortedFills) {
     const sz = Number(f.sz || 0);
+    if (sz <= 0) continue;
     const side = f.side || '';
     const direction = f.dir || '';
     const sDelta = side === 'B' ? sz * input.ratio : -(sz * input.ratio);
 
     if (direction.includes('Open')) {
-      batchOpenDelta += sDelta;
+      if (input.blocked) {
+        sawBlockedOpen = true;
+      } else {
+        batchOpenDelta += sDelta;
+      }
     } else if (direction.includes('Close')) {
       hasClose = true;
       const avail = input.curV + cleanedPend + batchOpenDelta + batchCloseDelta;
@@ -346,23 +362,54 @@ export function aggregateBatchFills(input: BatchAggregationInput): BatchAggregat
         if (avail > 0) {
           batchCloseDelta += Math.max(-(startPos * input.ratio), -avail);
         }
-        batchOpenDelta -= openPart * input.ratio;
+        if (openPart > 0) {
+          if (input.blocked) sawBlockedOpen = true;
+          else batchOpenDelta -= openPart * input.ratio;
+        }
       } else {
         if (avail < 0) {
           batchCloseDelta += Math.min(startPos * input.ratio, -avail);
         }
-        batchOpenDelta += openPart * input.ratio;
+        if (openPart > 0) {
+          if (input.blocked) sawBlockedOpen = true;
+          else batchOpenDelta += openPart * input.ratio;
+        }
+      }
+    } else if (f.startPosition !== undefined && !direction.toLowerCase().includes('settlement')) {
+      // Fallback for liquidation / ADL / unexpected dir labels using signed startPosition + side
+      const signedStart = Number(f.startPosition || 0);
+      const avail = input.curV + cleanedPend + batchOpenDelta + batchCloseDelta;
+      if (side === 'A' && signedStart > 0) {
+        hasClose = true;
+        const closePart = Math.min(sz, signedStart);
+        const openPart = Math.max(sz - signedStart, 0);
+        if (avail > 0) {
+          batchCloseDelta += Math.max(-(closePart * input.ratio), -avail);
+        }
+        if (openPart > 0) {
+          if (input.blocked) sawBlockedOpen = true;
+          else batchOpenDelta -= openPart * input.ratio;
+        }
+      } else if (side === 'B' && signedStart < 0) {
+        hasClose = true;
+        const closePart = Math.min(sz, Math.abs(signedStart));
+        const openPart = Math.max(sz - Math.abs(signedStart), 0);
+        if (avail < 0) {
+          batchCloseDelta += Math.min(closePart * input.ratio, -avail);
+        }
+        if (openPart > 0) {
+          if (input.blocked) sawBlockedOpen = true;
+          else batchOpenDelta += openPart * input.ratio;
+        }
+      } else if (side === 'B' || side === 'A') {
+        if (input.blocked) sawBlockedOpen = true;
+        else batchOpenDelta += sDelta;
       }
     }
   }
 
-  let skippedPureOpenWhenBlocked = false;
-  if (input.blocked && Math.abs(batchOpenDelta) > 1e-9) {
-    if (Math.abs(batchCloseDelta) < 1e-9) {
-      skippedPureOpenWhenBlocked = true;
-    }
-    batchOpenDelta = 0;
-  }
+  const skippedPureOpenWhenBlocked =
+    input.blocked && sawBlockedOpen && !hasClose && Math.abs(batchCloseDelta) < 1e-9;
 
   return {
     sortedFills,
@@ -375,6 +422,145 @@ export function aggregateBatchFills(input: BatchAggregationInput): BatchAggregat
     batchCloseDelta,
     totalNewDelta: batchOpenDelta + batchCloseDelta,
     skippedPureOpenWhenBlocked,
+  };
+}
+
+export function isCloseOnlyBatch(fills: Pick<FillEvent, 'dir'>[]): boolean {
+  if (fills.length === 0) return false;
+  let sawClose = false;
+  for (const f of fills) {
+    const d = f.dir || '';
+    if (d.includes('Open') || d.includes('>')) return false;
+    if (d.includes('Close')) sawClose = true;
+  }
+  return sawClose;
+}
+
+export function prioritizeBatchesForFlush<T extends [string, FillEvent[]]>(batches: T[]): T[] {
+  return [...batches].sort((a, b) => {
+    const aClose = isCloseOnlyBatch(a[1]) ? 0 : 1;
+    const bClose = isCloseOnlyBatch(b[1]) ? 0 : 1;
+    return aClose - bClose;
+  });
+}
+
+export interface FullClosePlan {
+  action: 'skip_already_flat_onchain' | 'execute' | 'defer_dust';
+  closeSz: number;
+  canReduce: boolean;
+  isFullOnchainDust: boolean;
+}
+
+export function planFullCloseOnLeaderFlat(params: {
+  dryRun: boolean;
+  curV: number;
+  flooredCurV: number;
+  onchainSz: number | null;
+  totalV: number;
+  lastPx: number;
+  minOrderUsd: number;
+  szDecimals: number;
+}): FullClosePlan {
+  const { dryRun, curV, flooredCurV, onchainSz, totalV, lastPx, minOrderUsd, szDecimals } = params;
+
+  if (!dryRun && onchainSz !== null && Math.abs(onchainSz) < 1e-8) {
+    return {
+      action: 'skip_already_flat_onchain',
+      closeSz: 0,
+      canReduce: false,
+      isFullOnchainDust: false,
+    };
+  }
+
+  let closeSz = flooredCurV;
+  const sameSignOnchain = onchainSz !== null && curV * onchainSz > 0;
+  const isFullOnchainDust =
+    sameSignOnchain &&
+    Math.abs(onchainSz!) > 0 &&
+    (Math.abs(Math.abs(onchainSz!) - closeSz) / Math.max(Math.abs(onchainSz!), 1e-9) < 1e-4 ||
+      Math.abs(onchainSz!) <= closeSz);
+
+  if (!dryRun && sameSignOnchain && Math.abs(onchainSz!) < closeSz) {
+    const flooredOnchain = floorSize(Math.abs(onchainSz!), szDecimals);
+    closeSz = isFullOnchainDust && flooredOnchain * lastPx < minOrderUsd ? Math.abs(onchainSz!) : flooredOnchain;
+  }
+
+  if (closeSz <= 0) {
+    return {
+      action: sameSignOnchain && Math.abs(onchainSz!) > 0 && isFullOnchainDust ? 'execute' : 'defer_dust',
+      closeSz: isFullOnchainDust ? Math.abs(onchainSz!) : 0,
+      canReduce: isFullOnchainDust,
+      isFullOnchainDust,
+    };
+  }
+
+  const isBuy = curV < 0;
+  const signedClose = isBuy ? closeSz : -closeSz;
+  const afterCloseV = totalV + signedClose;
+  const canReduce =
+    isFullOnchainDust ||
+    (Math.abs(afterCloseV) < Math.abs(totalV) - 1e-10 &&
+      (totalV * afterCloseV >= -1e-12 || Math.abs(afterCloseV) < 1e-8));
+
+  if (dryRun || closeSz * lastPx >= minOrderUsd || isFullOnchainDust) {
+    return {
+      action: 'execute',
+      closeSz,
+      canReduce,
+      isFullOnchainDust,
+    };
+  }
+
+  return {
+    action: 'defer_dust',
+    closeSz,
+    canReduce,
+    isFullOnchainDust: false,
+  };
+}
+
+export function checkAndRecordOpenWave(params: {
+  coin: string;
+  nowSec: number;
+  openTimestamps: number[];
+  lastCoinWave: Record<string, number>;
+  maxOpensPerHour?: number;
+  waveWindowSec?: number;
+}): {
+  allowed: boolean;
+  openTimestamps: number[];
+  lastCoinWave: Record<string, number>;
+} {
+  const maxOpens = params.maxOpensPerHour ?? ENGINE_CONSTANTS.MAX_OPENS_PER_HOUR;
+  const waveSec = params.waveWindowSec ?? 180;
+  const pruned = params.openTimestamps.filter((t) => params.nowSec - t <= 3600);
+  const nextCoinWave: Record<string, number> = {};
+  for (const [k, ts] of Object.entries(params.lastCoinWave)) {
+    if (params.nowSec - ts <= 3600) {
+      nextCoinWave[k] = ts;
+    }
+  }
+
+  const lastWave = nextCoinWave[params.coin] ?? 0;
+  const isNewWave = params.nowSec - lastWave > waveSec;
+
+  if (isNewWave && pruned.length >= maxOpens) {
+    return {
+      allowed: false,
+      openTimestamps: pruned,
+      lastCoinWave: nextCoinWave,
+    };
+  }
+
+  if (isNewWave) {
+    pruned.push(params.nowSec);
+    nextCoinWave[params.coin] = params.nowSec;
+  }
+
+  return {
+    allowed: true,
+    openTimestamps: pruned,
+    lastCoinWave: nextCoinWave,
   };
 }
 

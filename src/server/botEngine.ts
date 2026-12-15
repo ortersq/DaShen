@@ -21,10 +21,15 @@ import {
   LEADERS,
   aggregateBatchFills,
   buildBarkNotifyUrl,
+  checkAndRecordOpenWave,
   compute24hNetInflow,
   computeSafeLeaderRatio,
   determineAutoWeights,
   floorSize,
+  isTradablePerpCoin,
+  makeFillDedupKey,
+  planFullCloseOnLeaderFlat,
+  prioritizeBatchesForFlush,
   roundHlPrice,
   shouldAdvanceRestPoll,
   type FillEvent,
@@ -195,6 +200,10 @@ export class HyperliquidCopyEngine {
   private bufferFirstArrival = new Map<string, number>();
   private bufferLastArrival = new Map<string, number>();
   private leverageSetCoins = new Set<string>();
+  private coinMaxLeverage = new Map<string, number>();
+  private lastSymbolReloadMs = 0;
+  private stateEpoch = 0;
+  private lastOrphanCloseRetryMs = new Map<string, number>();
   private notifyCooldown = new Map<string, number>();
   private recentLogs: string[] = [];
 
@@ -468,12 +477,67 @@ export class HyperliquidCopyEngine {
     }
   }
 
+  private async refreshCoinMaxLeverage(): Promise<void> {
+    try {
+      const mainMeta = await this.infoClient.meta();
+      for (const item of mainMeta?.universe ?? []) {
+        if (item.name && typeof item.maxLeverage === 'number' && item.maxLeverage > 0) {
+          this.coinMaxLeverage.set(item.name, item.maxLeverage);
+        }
+      }
+      if (this.followXyz) {
+        const xyzMeta = await this.infoClient.meta({ dex: 'xyz' }).catch(() => null);
+        for (const item of xyzMeta?.universe ?? []) {
+          if (item.name && typeof item.maxLeverage === 'number' && item.maxLeverage > 0) {
+            this.coinMaxLeverage.set(item.name, item.maxLeverage);
+          }
+        }
+      }
+    } catch {
+      // keep existing leverage cache on transient meta error
+    }
+  }
+
+  private async ensureSymbolLoaded(coin: string): Promise<boolean> {
+    if (
+      this.symbolConverter &&
+      this.symbolConverter.getAssetId(coin) !== undefined &&
+      this.symbolConverter.getSzDecimals(coin) !== undefined
+    ) {
+      return true;
+    }
+    const now = Date.now();
+    if (now - this.lastSymbolReloadMs < 60_000) {
+      return false;
+    }
+    this.lastSymbolReloadMs = now;
+    try {
+      if (this.symbolConverter) {
+        await this.symbolConverter.reload();
+      } else {
+        this.symbolConverter = await SymbolConverter.create({
+          transport: this.httpTransport,
+          dexs: this.followXyz ? ['xyz'] : false,
+        });
+      }
+      await this.refreshCoinMaxLeverage();
+      return (
+        this.symbolConverter.getAssetId(coin) !== undefined &&
+        this.symbolConverter.getSzDecimals(coin) !== undefined
+      );
+    } catch {
+      return false;
+    }
+  }
+
   private async initClients(): Promise<void> {
     try {
       this.symbolConverter = await SymbolConverter.create({
         transport: this.httpTransport,
         dexs: this.followXyz ? ['xyz'] : false,
       });
+      this.lastSymbolReloadMs = Date.now();
+      await this.refreshCoinMaxLeverage();
     } catch (e) {
       this.logMsg(`初始化币种精度表异常: ${e instanceof Error ? e.message : String(e)}`);
     }
@@ -495,15 +559,29 @@ export class HyperliquidCopyEngine {
     }
   }
 
+  private resetTransientBuffers(): void {
+    this.fillBuffer.clear();
+    this.bufferFirstArrival.clear();
+    this.bufferLastArrival.clear();
+    this.seenTids.clear();
+    this.lastOrphanCloseRetryMs.clear();
+  }
+
   public async configureWallet(params: {
     masterAddress?: string;
     agentPrivateKey?: string;
     clear?: boolean;
   }): Promise<{ keyMode: KeyMode; message: string }> {
+    this.stateEpoch += 1;
+    this.resetTransientBuffers();
+    this.leverageSetCoins.clear();
+    this.accountAbstractionMode = 'unknown';
+
     if (params.clear) {
       this.masterAddress = '';
       this.agentPrivateKey = '';
       this.exchangeClient = null;
+      this.state = createEmptyState();
       this.accountAbstractionMode = '未配置';
       this.autoModeDesc = '未配置主钱包地址（只读监控公开大神，不展示虚假账户数据）';
       this.accountSnapshot = {
@@ -547,6 +625,7 @@ export class HyperliquidCopyEngine {
     this.loadState();
     await this.initClients();
     await this.refreshAll(true);
+    this.reconcileOnStartup();
     await this.connectWebSocket();
 
     const mode = this.getKeyMode();
@@ -573,9 +652,15 @@ export class HyperliquidCopyEngine {
         throw new Error('切换到实盘模式 (LIVE) 前必须先配置有效的 MASTER_ADDRESS 和 AGENT_PRIVATE_KEY');
       }
       if (this.dryRun !== params.dryRun) {
+        this.stateEpoch += 1;
+        this.resetTransientBuffers();
         this.dryRun = params.dryRun;
         this.loadState();
         this.logMsg(`运行模式已切换为: ${this.dryRun ? '模拟演习 DRY_RUN' : '实盘交易 LIVE'}`);
+        if (this.masterAddress) {
+          await this.refreshAll(true);
+          this.reconcileOnStartup();
+        }
       }
     }
 
@@ -620,11 +705,28 @@ export class HyperliquidCopyEngine {
       if (typeof globalThis.WebSocket === 'undefined') {
         globalThis.WebSocket = WebSocket as unknown as typeof globalThis.WebSocket;
       }
-      this.wsTransport = new WebSocketTransport({
+      const transport = new WebSocketTransport({
         resubscribe: true,
       });
-      this.subClient = new SubscriptionClient({ transport: this.wsTransport });
-      await this.wsTransport.ready();
+      this.wsTransport = transport;
+      transport.socket.addEventListener('open', () => {
+        if (this.wsTransport === transport) {
+          this.wsConnected = true;
+        }
+      });
+      transport.socket.addEventListener('close', () => {
+        if (this.wsTransport === transport) {
+          this.wsConnected = false;
+        }
+      });
+      transport.socket.addEventListener('error', () => {
+        if (this.wsTransport === transport && transport.socket.readyState !== 1) {
+          this.wsConnected = false;
+        }
+      });
+
+      this.subClient = new SubscriptionClient({ transport });
+      await transport.ready();
       this.wsConnected = true;
 
       for (const addr of Object.keys(LEADERS)) {
@@ -786,9 +888,11 @@ export class HyperliquidCopyEngine {
     }
 
     let perpAvDisplay = this.accountSnapshot.perpAv ?? 0;
+    let finalPositions = posList;
     if (!perpOk) {
       totalNtl = this.accountSnapshot.notional ?? 0;
       upnl = this.accountSnapshot.upnl ?? 0;
+      finalPositions = [...(this.accountSnapshot.positions ?? [])];
       if (!spotOk && this.accountSnapshot.configured) {
         return {
           equity: this.accountSnapshot.equity ?? 0,
@@ -844,7 +948,7 @@ export class HyperliquidCopyEngine {
       spotStables: Number(spotStables.toFixed(2)),
       perpAv: Number(perpAvDisplay.toFixed(2)),
       leverage: Number(effLev.toFixed(2)),
-      positions: posList,
+      positions: finalPositions,
       updatedAt: this.formatHmsTz8(),
       updatedTs: Date.now(),
     };
@@ -1011,14 +1115,15 @@ export class HyperliquidCopyEngine {
     const tid = String(fill.tid ?? '');
     if (!tid) return;
     if (Number(fill.time ?? 0) < this.minSessionIngestMs) return;
-    if (tid in this.state.processedTids) return;
-    if (this.seenTids.has(tid)) return;
+    const coin = fill.coin ?? '';
+    if (!isTradablePerpCoin(coin, this.followXyz)) return;
+
+    const dedupKey = makeFillDedupKey(leader, tid);
+    if (dedupKey in this.state.processedTids) return;
+    if (this.seenTids.has(dedupKey)) return;
 
     const nowS = Date.now() / 1000;
-    this.seenTids.set(tid, nowS);
-    const coin = fill.coin ?? '';
-    if (!coin || coin.startsWith('@') || coin.includes('/')) return;
-    if (!this.followXyz && coin.includes(':')) return;
+    this.seenTids.set(dedupKey, nowS);
 
     const key = `${leader}::${coin}`;
     const list = this.fillBuffer.get(key) ?? [];
@@ -1030,11 +1135,11 @@ export class HyperliquidCopyEngine {
     this.bufferLastArrival.set(key, nowS);
   }
 
-  private markFillsProcessed(fills: FillEvent[]): void {
+  private markFillsProcessed(leader: string, fills: FillEvent[]): void {
     const nowMs = Date.now();
     for (const f of fills) {
       const tid = String(f.tid ?? '');
-      if (tid) this.state.processedTids[tid] = nowMs;
+      if (tid) this.state.processedTids[makeFillDedupKey(leader, tid)] = nowMs;
     }
   }
 
@@ -1056,13 +1161,20 @@ export class HyperliquidCopyEngine {
     }
   }
 
-  private floorSizeChecked(coin: string, rawSz: number): { sz: number; supported: boolean } {
-    const dec = this.symbolConverter?.getSzDecimals(coin);
+  private async floorSizeCheckedAsync(
+    coin: string,
+    rawSz: number
+  ): Promise<{ sz: number; szDec: number; supported: boolean }> {
+    let dec = this.symbolConverter?.getSzDecimals(coin);
+    if (dec === undefined) {
+      await this.ensureSymbolLoaded(coin);
+      dec = this.symbolConverter?.getSzDecimals(coin);
+    }
     if (dec === undefined) {
       this.logMsg(`无法获取 ${coin} 精度(可能暂不支持该品种)`);
-      return { sz: 0, supported: false };
+      return { sz: 0, szDec: 2, supported: false };
     }
-    return { sz: floorSize(rawSz, dec), supported: true };
+    return { sz: floorSize(rawSz, dec), szDec: dec, supported: true };
   }
 
   private async executeTrade(
@@ -1084,13 +1196,16 @@ export class HyperliquidCopyEngine {
       return sz;
     }
 
-    if (!this.exchangeClient || !this.symbolConverter) {
+    if (!this.exchangeClient) {
       this.logMsg(`[实盘跳过] 未配置 API Wallet 私钥，无法执行 ${coin} 实盘下单`);
       return 0;
     }
 
-    const assetId = this.symbolConverter.getAssetId(coin);
-    const szDec = this.symbolConverter.getSzDecimals(coin) ?? 2;
+    if (this.symbolConverter?.getAssetId(coin) === undefined) {
+      await this.ensureSymbolLoaded(coin);
+    }
+    const assetId = this.symbolConverter?.getAssetId(coin);
+    const szDec = this.symbolConverter?.getSzDecimals(coin) ?? 2;
     if (assetId === undefined) {
       this.logMsg(`[不支持品种] 未找到 ${coin} 的资产编号`);
       return 0;
@@ -1098,11 +1213,18 @@ export class HyperliquidCopyEngine {
 
     try {
       if (!this.leverageSetCoins.has(coin)) {
+        const targetLev = Math.max(
+          1,
+          Math.min(
+            ENGINE_CONSTANTS.MAX_ORDER_LEVERAGE,
+            this.coinMaxLeverage.get(coin) ?? ENGINE_CONSTANTS.MAX_ORDER_LEVERAGE
+          )
+        );
         try {
           await this.exchangeClient.updateLeverage({
             asset: assetId,
             isCross: true,
-            leverage: ENGINE_CONSTANTS.MAX_ORDER_LEVERAGE,
+            leverage: targetLev,
           });
           this.leverageSetCoins.add(coin);
         } catch {
@@ -1110,7 +1232,7 @@ export class HyperliquidCopyEngine {
             await this.exchangeClient.updateLeverage({
               asset: assetId,
               isCross: false,
-              leverage: ENGINE_CONSTANTS.MAX_ORDER_LEVERAGE,
+              leverage: targetLev,
             });
             this.leverageSetCoins.add(coin);
           } catch {
@@ -1155,8 +1277,8 @@ export class HyperliquidCopyEngine {
         rawLimitPx = midPx * (isBuy ? 1 + slip : 1 - slip);
       }
 
-      const limitPxStr = formatPrice(String(roundHlPrice(rawLimitPx, szDec)), szDec);
-      const szStr = formatSize(String(sz), szDec);
+      const limitPxStr = formatPrice(rawLimitPx, szDec, 'perp');
+      const szStr = formatSize(sz, szDec);
 
       const res = await this.exchangeClient.order({
         orders: [
@@ -1195,7 +1317,7 @@ export class HyperliquidCopyEngine {
   private async flushBatchBuffer(): Promise<void> {
     if (this.isFlushing || this.fillBuffer.size === 0 || !this.masterAddress) return;
     const nowS = Date.now() / 1000;
-    const batches: [string, FillEvent[]][] = [];
+    const rawBatches: [string, FillEvent[]][] = [];
     for (const k of Array.from(this.fillBuffer.keys())) {
       const firstT = this.bufferFirstArrival.get(k) ?? nowS;
       const lastT = this.bufferLastArrival.get(k) ?? nowS;
@@ -1204,14 +1326,16 @@ export class HyperliquidCopyEngine {
         nowS - firstT >= ENGINE_CONSTANTS.MAX_BATCH_WINDOW_SEC
       ) {
         const list = this.fillBuffer.get(k);
-        if (list) batches.push([k, list]);
+        if (list) rawBatches.push([k, list]);
         this.fillBuffer.delete(k);
         this.bufferFirstArrival.delete(k);
         this.bufferLastArrival.delete(k);
       }
     }
-    if (batches.length === 0) return;
+    if (rawBatches.length === 0) return;
 
+    const batches = prioritizeBatchesForFlush(rawBatches);
+    const flushEpoch = this.stateEpoch;
     this.isFlushing = true;
 
     let stateDirty = false;
@@ -1220,6 +1344,7 @@ export class HyperliquidCopyEngine {
 
     try {
       for (const [key, fills] of batches) {
+        if (this.stateEpoch !== flushEpoch) break;
         const [leader, coin] = key.split('::');
         const cfg = LEADERS[leader];
         if (!cfg) continue;
@@ -1230,7 +1355,7 @@ export class HyperliquidCopyEngine {
           const pend = this.state.pendingDelta[leader]?.[coin] ?? 0;
 
           if (ratio <= 0 && Math.abs(curV) < 1e-8 && Math.abs(pend) < 1e-8) {
-            this.markFillsProcessed(fills);
+            this.markFillsProcessed(leader, fills);
             stateDirty = true;
             continue;
           }
@@ -1245,20 +1370,20 @@ export class HyperliquidCopyEngine {
 
           if (agg.lastPx <= 0) {
             this.logMsg(`[${cfg.name}] ${coin} 批次无有效价格，跳过本批`);
-            this.markFillsProcessed(fills);
+            this.markFillsProcessed(leader, fills);
             stateDirty = true;
             continue;
           }
 
           if (agg.skippedPureOpenWhenBlocked) {
             this.logMsg(`[${cfg.name}] 保护暂停/收尾中，跳过纯新开仓 ${coin}`);
-            this.markFillsProcessed(fills);
+            this.markFillsProcessed(leader, fills);
             stateDirty = true;
             continue;
           }
 
           if (Math.abs(agg.totalNewDelta) < 1e-9 && !agg.hasClose) {
-            this.markFillsProcessed(fills);
+            this.markFillsProcessed(leader, fills);
             stateDirty = true;
             continue;
           }
@@ -1271,68 +1396,81 @@ export class HyperliquidCopyEngine {
 
           if (agg.hasClose && Math.abs(curV) > 1e-8 && Math.abs(agg.batchOpenDelta) < 1e-9) {
             const leaderRem = await this.getLivePosSafe(leader, coin);
+            if (this.stateEpoch !== flushEpoch) break;
             if (leaderRem !== null && Math.abs(leaderRem) === 0) {
-              const { sz: closeSzInitial, supported } = this.floorSizeChecked(coin, Math.abs(curV));
-              if (!supported || closeSzInitial <= 0) {
-                this.markFillsProcessed(fills);
+              const { sz: flooredCurV, szDec, supported } = await this.floorSizeCheckedAsync(
+                coin,
+                Math.abs(curV)
+              );
+              if (this.stateEpoch !== flushEpoch) break;
+              if (!supported) {
+                this.markFillsProcessed(leader, fills);
                 stateDirty = true;
                 continue;
               }
-              let closeSz = closeSzInitial;
-              const isBuy = curV < 0;
               const onchainSz = await this.getLivePosSafe(this.masterAddress, coin);
+              if (this.stateEpoch !== flushEpoch) break;
               const totalV = Object.keys(LEADERS).reduce(
                 (acc, a) => acc + (this.state.virtualPos[a]?.[coin] ?? 0),
                 0
               );
 
-              const isFullOnchainDust =
-                onchainSz !== null &&
-                Math.abs(onchainSz) > 0 &&
-                (Math.abs(Math.abs(onchainSz) - closeSz) / Math.max(Math.abs(onchainSz), 1e-9) < 1e-4 ||
-                  Math.abs(onchainSz) <= closeSz);
+              const plan = planFullCloseOnLeaderFlat({
+                dryRun: this.dryRun,
+                curV,
+                flooredCurV,
+                onchainSz,
+                totalV,
+                lastPx: agg.lastPx,
+                minOrderUsd: ENGINE_CONSTANTS.MIN_ORDER_USD,
+                szDecimals: szDec,
+              });
 
-              if (isFullOnchainDust && closeSz * agg.lastPx < ENGINE_CONSTANTS.MIN_ORDER_USD) {
-                closeSz = Math.abs(onchainSz!);
+              if (plan.action === 'skip_already_flat_onchain') {
+                this.logMsg(`[${cfg.name}] 链上已无 ${coin} 持仓，直接清理名下账本残留`);
+                delete this.state.virtualPos[leader][coin];
+                delete this.state.pendingDelta[leader][coin];
+                this.markFillsProcessed(leader, fills);
+                this.saveState();
+                stateDirty = false;
+                continue;
               }
 
-              const signedClose = isBuy ? closeSz : -closeSz;
-              const afterCloseV = totalV + signedClose;
-              const canReduce =
-                isFullOnchainDust ||
-                (Math.abs(afterCloseV) < Math.abs(totalV) - 1e-10 &&
-                  (totalV * afterCloseV >= -1e-12 || Math.abs(afterCloseV) < 1e-8));
-
-              if (
-                this.dryRun ||
-                closeSz * agg.lastPx >= ENGINE_CONSTANTS.MIN_ORDER_USD ||
-                isFullOnchainDust
-              ) {
-                this.logMsg(`大神已清仓 ${coin}，全平名下残留 ${closeSz}`);
+              if (plan.action === 'execute') {
+                const isBuy = curV < 0;
+                this.logMsg(`大神已清仓 ${coin}，全平名下残留 ${plan.closeSz}`);
                 const filled = await this.executeTrade(
                   coin,
                   isBuy,
-                  closeSz,
+                  plan.closeSz,
                   agg.lastPx,
-                  canReduce,
+                  plan.canReduce,
                   agg.vwapPx
                 );
-                const onchainAlreadyZero = onchainSz !== null && Math.abs(onchainSz) === 0;
-                if (filled > 0 || (!this.dryRun && onchainAlreadyZero)) {
+                if (this.stateEpoch !== flushEpoch) break;
+
+                const postOnchainSz = filled === 0 && !this.dryRun
+                  ? await this.getLivePosSafe(this.masterAddress, coin)
+                  : onchainSz;
+                if (this.stateEpoch !== flushEpoch) break;
+                const onchainAlreadyZero =
+                  !this.dryRun && postOnchainSz !== null && Math.abs(postOnchainSz) < 1e-8;
+
+                if (filled > 0 || onchainAlreadyZero) {
                   delete this.state.virtualPos[leader][coin];
                   delete this.state.pendingDelta[leader][coin];
-                  this.markFillsProcessed(fills);
+                  this.markFillsProcessed(leader, fills);
                   this.saveState();
                   stateDirty = false;
                   didTrade = true;
                 } else {
                   this.state.pendingDelta[leader][coin] = Number((-curV).toFixed(8));
-                  this.markFillsProcessed(fills);
+                  this.markFillsProcessed(leader, fills);
                   stateDirty = true;
                 }
               } else {
                 this.state.pendingDelta[leader][coin] = Number((-curV).toFixed(8));
-                this.markFillsProcessed(fills);
+                this.markFillsProcessed(leader, fills);
                 stateDirty = true;
               }
               continue;
@@ -1345,9 +1483,10 @@ export class HyperliquidCopyEngine {
           const isIncreasingRisk =
             Math.abs(agg.batchOpenDelta) > 1e-9 || Math.abs(newVTotal) > Math.abs(baseV) + 1e-9;
 
-          const { sz: execSz, supported } = this.floorSizeChecked(coin, Math.abs(newPend));
+          const { sz: execSz, supported } = await this.floorSizeCheckedAsync(coin, Math.abs(newPend));
+          if (this.stateEpoch !== flushEpoch) break;
           if (!supported) {
-            this.markFillsProcessed(fills);
+            this.markFillsProcessed(leader, fills);
             stateDirty = true;
             continue;
           }
@@ -1359,7 +1498,7 @@ export class HyperliquidCopyEngine {
             } else {
               this.state.pendingDelta[leader][coin] = Number(newPend.toFixed(8));
             }
-            this.markFillsProcessed(fills);
+            this.markFillsProcessed(leader, fills);
             stateDirty = true;
             if (Math.abs(newPend) >= 1e-8) {
               this.logMsg(
@@ -1373,8 +1512,9 @@ export class HyperliquidCopyEngine {
 
           if (isIncreasingRisk) {
             const snapAgeSec = (Date.now() - this.accountSnapshot.updatedTs) / 1000;
-            if (snapAgeSec > 3) {
+            if (didTrade || snapAgeSec > 3) {
               await this.refreshMySnapshot(false);
+              if (this.stateEpoch !== flushEpoch) break;
               batchAddedNtl = 0;
             }
             const myEq = this.accountSnapshot.equity ?? 0;
@@ -1382,28 +1522,31 @@ export class HyperliquidCopyEngine {
 
             if (myEq > 0 && notional > myEq * ENGINE_CONSTANTS.MAX_SINGLE_ORDER_MULT) {
               this.logMsg(`[单笔金额锁] ${coin} 金额 $${notional.toFixed(0)} 超出净值 4x，已拦截`);
-              this.markFillsProcessed(fills);
+              this.markFillsProcessed(leader, fills);
               stateDirty = true;
               continue;
             }
             if (myEq > 0 && (myNtl + batchAddedNtl + notional) / myEq > ENGINE_CONSTANTS.MAX_ACCOUNT_LEVERAGE) {
               this.logMsg(`[总杠杆封顶] 账户总敞口将超 ${ENGINE_CONSTANTS.MAX_ACCOUNT_LEVERAGE}x，拦截新增 ${coin}`);
-              this.markFillsProcessed(fills);
+              this.markFillsProcessed(leader, fills);
               stateDirty = true;
               continue;
             }
 
             const nowSOpen = Date.now() / 1000;
-            const lastCoinWave = this.state.lastCoinWave[coin] ?? 0;
-            if (nowSOpen - lastCoinWave > 180) {
-              this.state.openTimestamps.push(nowSOpen);
-              this.state.lastCoinWave[coin] = nowSOpen;
-            }
-            this.state.openTimestamps = this.state.openTimestamps.filter((t) => nowSOpen - t <= 3600);
-            if (this.state.openTimestamps.length >= ENGINE_CONSTANTS.MAX_OPENS_PER_HOUR) {
+            const waveRes = checkAndRecordOpenWave({
+              coin,
+              nowSec: nowSOpen,
+              openTimestamps: this.state.openTimestamps,
+              lastCoinWave: this.state.lastCoinWave,
+              maxOpensPerHour: ENGINE_CONSTANTS.MAX_OPENS_PER_HOUR,
+            });
+            this.state.openTimestamps = waveRes.openTimestamps;
+            this.state.lastCoinWave = waveRes.lastCoinWave;
+            if (!waveRes.allowed) {
               this.state.globalManualPause = true;
               this.state.globalPauseReason = `1h独立建仓波次达${ENGINE_CONSTANTS.MAX_OPENS_PER_HOUR}次熔断`;
-              this.markFillsProcessed(fills);
+              this.markFillsProcessed(leader, fills);
               this.saveState();
               stateDirty = false;
               this.logMsg(`[波次死循环熔断] 1小时内独立建仓波次已达 ${ENGINE_CONSTANTS.MAX_OPENS_PER_HOUR} 次上限，已全局暂停新开仓`);
@@ -1430,6 +1573,8 @@ export class HyperliquidCopyEngine {
             canReduce,
             agg.vwapPx
           );
+          if (this.stateEpoch !== flushEpoch) break;
+
           if (filledSz > 0) {
             const signedFilled = isBuy ? filledSz : -filledSz;
             const newV = curV + signedFilled;
@@ -1447,7 +1592,7 @@ export class HyperliquidCopyEngine {
             if (isIncreasingRisk) {
               batchAddedNtl += filledSz * agg.lastPx;
             }
-            this.markFillsProcessed(fills);
+            this.markFillsProcessed(leader, fills);
             this.saveState();
             stateDirty = false;
             didTrade = true;
@@ -1455,7 +1600,7 @@ export class HyperliquidCopyEngine {
             if (!isIncreasingRisk) {
               this.state.pendingDelta[leader][coin] = Number(newPend.toFixed(8));
             }
-            this.markFillsProcessed(fills);
+            this.markFillsProcessed(leader, fills);
             stateDirty = true;
           }
         } catch (e) {
@@ -1463,10 +1608,95 @@ export class HyperliquidCopyEngine {
         }
       }
     } finally {
-      if (stateDirty) this.saveState();
-      if (didTrade) await this.refreshMySnapshot(false);
+      if (stateDirty && this.stateEpoch === flushEpoch) this.saveState();
+      if (didTrade && this.stateEpoch === flushEpoch) await this.refreshMySnapshot(false);
       this.isFlushing = false;
     }
+  }
+
+  private async retryOrphanPendingCloses(): Promise<void> {
+    if (this.isFlushing || !this.masterAddress) return;
+    if (this.getKeyMode() !== 'full' && !this.dryRun) return;
+
+    const nowMs = Date.now();
+    const retryEpoch = this.stateEpoch;
+    let didRetryTrade = false;
+    let dirty = false;
+
+    for (const leader of Object.keys(LEADERS)) {
+      if (this.stateEpoch !== retryEpoch) return;
+      const pendMap = this.state.pendingDelta[leader] ?? {};
+      for (const [coin, pend] of Object.entries(pendMap)) {
+        if (this.stateEpoch !== retryEpoch) return;
+        const curV = this.state.virtualPos[leader]?.[coin] ?? 0;
+        if (Math.abs(curV) < 1e-8 || curV * pend >= 0) continue;
+        // Only auto-retry if pendingDelta is trying to close substantially all of curV or reduce-only mode is active
+        if (Math.abs(curV + pend) > 1e-6 && !this.state.onlyReduce[leader]) continue;
+
+        const retryKey = `${leader}::${coin}`;
+        if (nowMs - (this.lastOrphanCloseRetryMs.get(retryKey) ?? 0) < 15_000) continue;
+
+        // Skip if there are buffered fills waiting for this coin
+        if (this.fillBuffer.has(retryKey)) continue;
+
+        const leaderRem = await this.getLivePosSafe(leader, coin);
+        if (this.stateEpoch !== retryEpoch) return;
+        if (leaderRem === null || Math.abs(leaderRem) > 0) continue;
+
+        this.lastOrphanCloseRetryMs.set(retryKey, nowMs);
+        const { sz: flooredCurV, szDec, supported } = await this.floorSizeCheckedAsync(coin, Math.abs(curV));
+        if (!supported || this.stateEpoch !== retryEpoch) continue;
+
+        const dex = coin.includes(':') ? coin.split(':')[0] : '';
+        let midPx = 0;
+        try {
+          const mids = await this.infoClient.allMids(dex ? { dex } : undefined);
+          midPx = Number(mids[coin] ?? 0);
+        } catch {
+          midPx = 0;
+        }
+        if (midPx <= 0) continue;
+
+        const onchainSz = await this.getLivePosSafe(this.masterAddress, coin);
+        if (this.stateEpoch !== retryEpoch) return;
+        const totalV = Object.keys(LEADERS).reduce(
+          (acc, a) => acc + (this.state.virtualPos[a]?.[coin] ?? 0),
+          0
+        );
+
+        const plan = planFullCloseOnLeaderFlat({
+          dryRun: this.dryRun,
+          curV,
+          flooredCurV,
+          onchainSz,
+          totalV,
+          lastPx: midPx,
+          minOrderUsd: ENGINE_CONSTANTS.MIN_ORDER_USD,
+          szDecimals: szDec,
+        });
+
+        if (plan.action === 'skip_already_flat_onchain') {
+          delete this.state.virtualPos[leader][coin];
+          delete this.state.pendingDelta[leader][coin];
+          dirty = true;
+          this.logMsg(`[残留清理] ${coin} 链上已平仓，自动清理虚拟账本`);
+        } else if (plan.action === 'execute') {
+          const isBuy = curV < 0;
+          this.logMsg(`[自动补平] 大神已清仓 ${coin}，自动补单全平残留 ${plan.closeSz}`);
+          const filled = await this.executeTrade(coin, isBuy, plan.closeSz, midPx, plan.canReduce);
+          if (this.stateEpoch !== retryEpoch) return;
+          if (filled > 0) {
+            delete this.state.virtualPos[leader][coin];
+            delete this.state.pendingDelta[leader][coin];
+            dirty = true;
+            didRetryTrade = true;
+          }
+        }
+      }
+    }
+
+    if (dirty && this.stateEpoch === retryEpoch) this.saveState();
+    if (didRetryTrade && this.stateEpoch === retryEpoch) await this.refreshMySnapshot(false);
   }
 
   private async pollLeadersRestFallback(): Promise<void> {
@@ -1479,7 +1709,7 @@ export class HyperliquidCopyEngine {
         Number(this.state.lastRestPoll || nowMs) - 120000
       );
 
-      // v6.3 Fix #1: advance lastRestPoll ONLY if ALL leaders' REST polls succeed
+      // Advance lastRestPoll ONLY if ALL leaders' REST polls succeed
       const outcomes: boolean[] = [];
       for (const addr of Object.keys(LEADERS)) {
         try {
@@ -1499,6 +1729,8 @@ export class HyperliquidCopyEngine {
       if (shouldAdvanceRestPoll(outcomes)) {
         this.state.lastRestPoll = nowMs;
       }
+
+      await this.retryOrphanPendingCloses();
     } finally {
       this.isPolling = false;
     }
@@ -1514,6 +1746,10 @@ export class HyperliquidCopyEngine {
       if (t < cutoffMs) delete this.state.processedTids[k];
     }
     this.state.openTimestamps = this.state.openTimestamps.filter((t) => nowS - t <= 3600);
+    for (const [c, t] of Object.entries(this.state.lastCoinWave)) {
+      if (nowS - t > 3600) delete this.state.lastCoinWave[c];
+    }
+    this.saveState();
   }
 
   private async checkDailyHeartbeat(): Promise<void> {
@@ -1595,9 +1831,16 @@ export class HyperliquidCopyEngine {
       throw new Error('未配置主钱包地址，无法执行全平操作');
     }
     this.logMsg('[紧急] 手动触发一键全平所有仓位');
+    this.stateEpoch += 1;
     this.fillBuffer.clear();
     this.bufferFirstArrival.clear();
     this.bufferLastArrival.clear();
+
+    // Wait briefly if a batch flush is mid-flight so state isn't overwritten asynchronously
+    const waitStart = Date.now();
+    while (this.isFlushing && Date.now() - waitStart < 5000) {
+      await new Promise((r) => setTimeout(r, 50));
+    }
 
     if (this.dryRun) {
       for (const a of Object.keys(LEADERS)) {
@@ -1612,18 +1855,42 @@ export class HyperliquidCopyEngine {
 
     await this.refreshMySnapshot(false);
     const positions = [...this.accountSnapshot.positions];
+    const failedCoins: string[] = [];
     for (const p of positions) {
       if (Math.abs(p.szi) < 1e-9) continue;
       const isBuy = p.szi < 0;
-      await this.executeTrade(p.coin, isBuy, Math.abs(p.szi), p.entryPx, true);
+      const filled = await this.executeTrade(p.coin, isBuy, Math.abs(p.szi), p.entryPx, true);
+      if (filled <= 0) {
+        failedCoins.push(p.coin);
+      }
     }
 
+    await this.refreshMySnapshot(false);
+    const remainingCoins = this.accountSnapshot.positions
+      .filter((p) => Math.abs(p.szi) >= 1e-9)
+      .map((p) => p.coin);
+
     for (const a of Object.keys(LEADERS)) {
-      this.state.virtualPos[a] = {};
-      this.state.pendingDelta[a] = {};
+      if (remainingCoins.length === 0) {
+        this.state.virtualPos[a] = {};
+        this.state.pendingDelta[a] = {};
+      } else {
+        for (const coin of Object.keys(this.state.virtualPos[a] ?? {})) {
+          if (!remainingCoins.includes(coin)) {
+            delete this.state.virtualPos[a][coin];
+            delete this.state.pendingDelta[a][coin];
+          }
+        }
+      }
     }
     this.saveState();
-    await this.refreshMySnapshot(false);
+    if (remainingCoins.length > 0 || failedCoins.length > 0) {
+      const msg = `部分仓位未能立即全平，请手动核查链上持仓: ${(
+        remainingCoins.length > 0 ? remainingCoins : failedCoins
+      ).join(', ')}`;
+      this.logMsg(`[紧急] ${msg}`);
+      throw new Error(msg);
+    }
   }
 
   public async sendTestNotification(): Promise<{ ok: boolean; message: string; channel: string }> {
