@@ -113,6 +113,7 @@ interface PersistedBotState {
   lastRestPoll: number;
   processedTids: Record<string, number>;
   inFlightOrders: Record<string, PersistedInFlightOrder>;
+  pendingFills: Record<string, FillEvent[]>;
   onlyReduce: Record<string, boolean>;
   manualPaused: Record<string, boolean>;
   globalManualPause: boolean;
@@ -157,6 +158,7 @@ function createEmptyState(): PersistedBotState {
     lastRestPoll: 0,
     processedTids: {},
     inFlightOrders: {},
+    pendingFills: {},
     onlyReduce: { [L15_ADDR]: false, [L7_ADDR]: false },
     manualPaused: { [L15_ADDR]: false, [L7_ADDR]: false },
     globalManualPause: false,
@@ -372,11 +374,20 @@ export class HyperliquidCopyEngine {
         },
         processedTids: loaded.processedTids ?? {},
         inFlightOrders: loaded.inFlightOrders ?? {},
+        pendingFills: loaded.pendingFills ?? {},
         openTimestamps: Array.isArray(loaded.openTimestamps) ? loaded.openTimestamps : [],
       };
     } else {
       this.state = base;
     }
+
+    // Restore the durable fill inbox before websocket and REST ingestion resumes.
+    this.fillBuffer = new Map(
+      Object.entries(this.state.pendingFills ?? {}).map(([key, fills]) => [
+        key,
+        Array.isArray(fills) ? fills : [],
+      ])
+    );
 
     const nowMs = Date.now();
     const prevPollMs = Number(this.state.lastRestPoll || 0);
@@ -1005,6 +1016,11 @@ export class HyperliquidCopyEngine {
     if (Number(fill.time ?? 0) < this.minSessionIngestMs) return;
     const fillKey = buildLeaderFillKey(leader, tid);
     if (fillKey in this.state.processedTids || tid in this.state.processedTids) return; // legacy state-file compatibility
+    if (
+      Object.values(this.state.inFlightOrders ?? {}).some(
+        (intent) => intent.leader === leader && intent.fillTids.includes(tid)
+      )
+    ) return;
     if (this.seenTids.has(fillKey)) return;
 
     const coin = fill.coin ?? '';
@@ -1016,14 +1032,37 @@ export class HyperliquidCopyEngine {
     const list = this.fillBuffer.get(key) ?? [];
     list.push(fill);
     this.fillBuffer.set(key, list);
+    const durable = this.state.pendingFills[key] ?? [];
+    if (!durable.some((item) => String(item.tid ?? '') === tid)) {
+      this.state.pendingFills[key] = [...durable, fill];
+    }
+    this.saveState();
+  }
+
+  private removePendingFills(leader: string, coin: string, tids: string[]): void {
+    const key = `${leader}::${coin}`;
+    const remove = new Set(tids);
+    const remaining = (this.state.pendingFills[key] ?? []).filter(
+      (fill) => !remove.has(String(fill.tid ?? ''))
+    );
+    if (remaining.length === 0) delete this.state.pendingFills[key];
+    else this.state.pendingFills[key] = remaining;
   }
 
   private markFillsProcessed(leader: string, fills: FillEvent[]): void {
     const nowMs = Date.now();
+    const byCoin = new Map<string, string[]>();
     for (const f of fills) {
       const tid = String(f.tid ?? '');
-      if (tid) this.state.processedTids[buildLeaderFillKey(leader, tid)] = nowMs;
+      if (tid) {
+        this.state.processedTids[buildLeaderFillKey(leader, tid)] = nowMs;
+        const coin = String(f.coin ?? '');
+        const tids = byCoin.get(coin) ?? [];
+        tids.push(tid);
+        byCoin.set(coin, tids);
+      }
     }
+    for (const [coin, tids] of byCoin) this.removePendingFills(leader, coin, tids);
   }
 
   private async getLivePosSafe(userAddr: string, coin: string): Promise<number | null> {
@@ -1095,6 +1134,7 @@ export class HyperliquidCopyEngine {
     for (const tid of intent.fillTids) {
       if (tid) this.state.processedTids[buildLeaderFillKey(intent.leader, tid)] = Date.now();
     }
+    this.removePendingFills(intent.leader, intent.coin, intent.fillTids);
     delete this.state.inFlightOrders[key];
   }
 
@@ -1720,7 +1760,7 @@ export class HyperliquidCopyEngine {
         outcomes.push(await this.pollLeaderFillsByTime(addr, pollFrom, nowMs));
       }
 
-      if (shouldAdvanceRestPoll(outcomes)) {
+      if (shouldAdvanceRestPoll(outcomes) && !this.statePersistenceFault) {
         this.state.lastRestPoll = nowMs;
         this.minSessionIngestMs = Math.max(0, nowMs - 120000);
         this.restBackfillHealthy = this.saveState();
@@ -1741,13 +1781,11 @@ export class HyperliquidCopyEngine {
 
   private cleanupSeenAndOldTids(): void {
     const nowS = Date.now() / 1000;
-    const cutoffMs = Date.now() - (ENGINE_CONSTANTS.MAX_RESTART_BACKFILL_MS + 600000);
     for (const [k, t] of this.seenTids.entries()) {
       if (nowS - t > 7200) this.seenTids.delete(k);
     }
-    for (const [k, t] of Object.entries(this.state.processedTids)) {
-      if (t < cutoffMs) delete this.state.processedTids[k];
-    }
+    // Keep processed TIDs durable: the REST cursor may intentionally remain behind
+    // during outages, and pruning by wall-clock time can re-enable duplicate fills.
     this.state.openTimestamps = this.state.openTimestamps.filter((t) => nowS - t <= 3600);
   }
 
@@ -2130,6 +2168,10 @@ export class HyperliquidCopyEngine {
       autoModeDesc: this.autoModeDesc,
       globalPause: this.state.globalManualPause,
       globalPauseReason: this.state.globalPauseReason,
+      restBackfillHealthy: this.restBackfillHealthy,
+      accountSnapshotComplete: this.accountSnapshotComplete,
+      pendingFillCount: Object.values(this.state.pendingFills).reduce((sum, fills) => sum + fills.length, 0),
+      inFlightOrderCount: Object.keys(this.state.inFlightOrders).length,
       maxLeverage: ENGINE_CONSTANTS.MAX_ACCOUNT_LEVERAGE,
       opens1h,
       maxOpens1h: ENGINE_CONSTANTS.MAX_OPENS_PER_HOUR,
