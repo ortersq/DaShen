@@ -159,3 +159,27 @@ test('floorSize and roundHlPrice follow Hyperliquid precision rules', () => {
   assert.equal(roundHlPrice(95123.456, 5), 95123);
   assert.equal(roundHlPrice(12.34567, 2), 12.346);
 });
+
+
+test('calculateFilledSizeFromOrderStatus is conservative for IOC order states', async () => {
+  const { calculateFilledSizeFromOrderStatus } = await import('./copyLogic');
+  assert.equal(calculateFilledSizeFromOrderStatus(1, 'filled', '1', '0'), 1);
+  assert.equal(calculateFilledSizeFromOrderStatus(1, 'canceled', '1', '0.4'), 0.6);
+  assert.equal(calculateFilledSizeFromOrderStatus(1, 'canceled', '1', '1'), 0);
+  assert.equal(calculateFilledSizeFromOrderStatus(1, 'open', '1', '0.4'), null);
+  assert.equal(calculateFilledSizeFromOrderStatus(1, 'canceled', '1', 'bad'), null);
+});
+
+test('restPollStartTime resumes old durable cursors after outages longer than 15 minutes', async () => {
+  const { restPollStartTime } = await import('./copyLogic');
+  const now = 10_000_000;
+  const previous = now - 4 * 60 * 60 * 1000;
+  assert.equal(restPollStartTime(previous, now), previous - 120000);
+  assert.equal(restPollStartTime(0, now), now);
+});
+
+test('buildLeaderFillKey scopes TIDs to each leader', async () => {
+  const { buildLeaderFillKey } = await import('./copyLogic');
+  assert.notEqual(buildLeaderFillKey(L15_ADDR, 123), buildLeaderFillKey(L7_ADDR, 123));
+  assert.equal(buildLeaderFillKey(L15_ADDR, 123), `${L15_ADDR}::123`);
+});
