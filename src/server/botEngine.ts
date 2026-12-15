@@ -232,6 +232,7 @@ export class HyperliquidCopyEngine {
   private statePersistenceFault = false;
   private accountSnapshotComplete = false;
   private isPolling = false;
+  private isRecoveringOrders = false;
   private emergencyClosing = false;
   private restBackfillHealthy = false;
   private pendingRetryAfter = new Map<string, number>();
@@ -388,6 +389,13 @@ export class HyperliquidCopyEngine {
         Array.isArray(fills) ? fills : [],
       ])
     );
+    for (const [key, fills] of this.fillBuffer.entries()) {
+      const [leader] = key.split('::');
+      for (const fill of fills) {
+        const tid = String(fill.tid ?? '');
+        if (leader && tid) this.seenTids.set(buildLeaderFillKey(leader, tid), Date.now() / 1000);
+      }
+    }
 
     const nowMs = Date.now();
     const prevPollMs = Number(this.state.lastRestPoll || 0);
@@ -658,6 +666,9 @@ export class HyperliquidCopyEngine {
 
     this.cleanupTimer = setInterval(() => {
       this.cleanupSeenAndOldTids();
+      if (Object.keys(this.state.inFlightOrders).length > 0) {
+        void this.recoverInFlightOrders();
+      }
       void this.checkDailyHeartbeat();
     }, 60000);
   }
@@ -1025,10 +1036,14 @@ export class HyperliquidCopyEngine {
 
     const coin = fill.coin ?? '';
     if (!coin || coin.startsWith('@') || coin.includes('/')) return;
-    this.seenTids.set(fillKey, Date.now() / 1000);
     if (!this.followXyz && coin.includes(':')) return;
 
     const key = `${leader}::${coin}`;
+    if ((this.state.pendingFills[key] ?? []).some((item) => String(item.tid ?? '') === tid)) {
+      this.seenTids.set(fillKey, Date.now() / 1000);
+      return;
+    }
+    this.seenTids.set(fillKey, Date.now() / 1000);
     const list = this.fillBuffer.get(key) ?? [];
     list.push(fill);
     this.fillBuffer.set(key, list);
@@ -1047,6 +1062,12 @@ export class HyperliquidCopyEngine {
     );
     if (remaining.length === 0) delete this.state.pendingFills[key];
     else this.state.pendingFills[key] = remaining;
+
+    const queued = (this.fillBuffer.get(key) ?? []).filter(
+      (fill) => !remove.has(String(fill.tid ?? ''))
+    );
+    if (queued.length === 0) this.fillBuffer.delete(key);
+    else this.fillBuffer.set(key, queued);
   }
 
   private markFillsProcessed(leader: string, fills: FillEvent[]): void {
@@ -1139,11 +1160,14 @@ export class HyperliquidCopyEngine {
   }
 
   private async recoverInFlightOrders(): Promise<void> {
+    if (this.isRecoveringOrders) return;
     const intents = Object.entries(this.state.inFlightOrders ?? {});
     if (intents.length === 0) return;
 
+    this.isRecoveringOrders = true;
     let unresolved = false;
-    for (const [, intent] of intents) {
+    try {
+      for (const [, intent] of intents) {
       const filledSz = await this.getFilledSizeByCloid(intent.cloid, intent.requestedSz);
       if (filledSz === null) {
         unresolved = true;
@@ -1170,6 +1194,9 @@ export class HyperliquidCopyEngine {
         this.state.globalPauseReason = '存在结果未确认的订单，必须先核实链上状态';
       }
       this.saveState();
+    }
+    } finally {
+      this.isRecoveringOrders = false;
     }
   }
 
