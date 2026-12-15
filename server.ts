@@ -130,6 +130,15 @@ async function main() {
     }
   });
 
+  app.post('/api/notify/test', requireAuth, async (_req, res) => {
+    try {
+      const result = await engine.sendTestNotification();
+      res.json({ ...result, status: engine.getStatusSnapshot() });
+    } catch (e) {
+      res.status(400).json({ error: e instanceof Error ? e.message : '发送测试通知失败' });
+    }
+  });
+
   // Download standalone Python v6.3 script if user wants it
   app.get('/api/download/python-bot', requireAuth, (_req, res) => {
     const pyPath = path.resolve(process.cwd(), 'python', 'hl_copy_bot.py');

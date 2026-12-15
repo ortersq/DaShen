@@ -74,6 +74,12 @@ export interface ConsoleStatus {
   opens1h: number;
   maxOpens1h: number;
   notifyEnabled: boolean;
+  notifyChannels: {
+    telegram: boolean;
+    webhook: boolean;
+  };
+  lastRestPollTime: string;
+  engineHeartbeat: string;
   uptime: string;
   account: AccountSnapshot;
   leaders: LeaderSnapshot[];

@@ -249,6 +249,43 @@ export function WalletConfigModal({
                 />
               </div>
             </div>
+            <div className="flex justify-end pt-1">
+              <button
+                type="button"
+                onClick={async () => {
+                  setError('');
+                  try {
+                    // Update settings first if user typed them
+                    if (notifyWebhookUrl.trim() || tgBotToken.trim() || tgChatId.trim()) {
+                      await fetch('/api/config/settings', {
+                        method: 'POST',
+                        headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+                        body: JSON.stringify({
+                          ...(notifyWebhookUrl.trim() ? { notifyWebhookUrl: notifyWebhookUrl.trim() } : {}),
+                          ...(tgBotToken.trim() ? { tgBotToken: tgBotToken.trim() } : {}),
+                          ...(tgChatId.trim() ? { tgChatId: tgChatId.trim() } : {}),
+                        }),
+                      });
+                    }
+                    const res = await fetch('/api/notify/test', {
+                      method: 'POST',
+                      headers: { Authorization: `Bearer ${token}` },
+                    });
+                    const d = (await res.json()) as { ok?: boolean; message?: string; error?: string };
+                    if (!res.ok) {
+                      setError(d.error ?? '测试推送失败，请核对 Token 和 Chat ID');
+                    } else {
+                      alert(`✅ 测试消息已成功发出！\n${d.message || '请查看你的手机通知'}`);
+                    }
+                  } catch (err) {
+                    setError('发送测试推送失败: ' + String(err));
+                  }
+                }}
+                className="px-3 py-1.5 rounded-lg bg-blue-500/15 hover:bg-blue-500/25 border border-blue-500/30 text-xs font-medium text-blue-300"
+              >
+                🔔 立即测试推送连通性
+              </button>
+            </div>
           </div>
 
           {error && (

@@ -1,29 +1,78 @@
-import { KeyRound, Pause, Play, ShieldAlert, Terminal } from 'lucide-react';
+import { useState } from 'react';
+import { Bell, KeyRound, Pause, Play, ShieldAlert } from 'lucide-react';
 import type { ConsoleStatus } from '../types/console';
 import { fmtSignedUsd, fmtUsd } from '../utils/format';
 
 interface OverviewViewProps {
   status: ConsoleStatus;
+  token: string;
   onOpenWalletModal: () => void;
-  onGoDeploy: () => void;
   onToggleLeader: (addr: string) => void;
   onToggleGlobalPause: () => void;
   onEmergencyCloseAll: () => void;
+  onStatusUpdated: (next: ConsoleStatus) => void;
 }
 
 export function OverviewView({
   status,
+  token,
   onOpenWalletModal,
-  onGoDeploy,
   onToggleLeader,
   onToggleGlobalPause,
   onEmergencyCloseAll,
+  onStatusUpdated,
 }: OverviewViewProps) {
   const { account } = status;
   const isUnconfigured = status.keyMode === 'unconfigured';
+  const [testingNotify, setTestingNotify] = useState(false);
+  const [notifyMsg, setNotifyMsg] = useState<{ text: string; ok: boolean } | null>(null);
+
+  async function handleTestNotify() {
+    if (testingNotify) return;
+    setTestingNotify(true);
+    setNotifyMsg(null);
+    try {
+      const res = await fetch('/api/notify/test', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      const data = (await res.json()) as { ok?: boolean; message?: string; error?: string; status?: ConsoleStatus };
+      if (!res.ok) {
+        setNotifyMsg({ text: data.error ?? '测试通知发送失败', ok: false });
+      } else {
+        setNotifyMsg({ text: `推送成功！已向 ${data.message || '配置的通道'} 发送测试消息，请查看手机`, ok: true });
+        if (data.status) onStatusUpdated(data.status);
+      }
+    } catch {
+      setNotifyMsg({ text: '请求失败，请检查网络连接', ok: false });
+    } finally {
+      setTestingNotify(false);
+    }
+  }
 
   return (
     <div className="space-y-6">
+      {/* Toast Feedback for Notification Test */}
+      {notifyMsg && (
+        <div
+          role="alert"
+          className={`px-4 py-3 rounded-lg border text-xs flex items-center justify-between ${
+            notifyMsg.ok
+              ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-300'
+              : 'bg-red-500/10 border-red-500/30 text-red-300'
+          }`}
+        >
+          <span>{notifyMsg.text}</span>
+          <button
+            type="button"
+            onClick={() => setNotifyMsg(null)}
+            className="text-slate-400 hover:text-white ml-4"
+          >
+            关闭
+          </button>
+        </div>
+      )}
+
       {/* Configuration Notice or Active Command Bar */}
       {isUnconfigured ? (
         <section className="bg-[#101622] border border-amber-500/30 rounded-xl p-5 flex flex-col lg:flex-row lg:items-center lg:justify-between gap-4">
@@ -32,7 +81,7 @@ export function OverviewView({
               未配置主钱包地址与 API 私钥 · 个人账户保持空状态
             </h2>
             <p className="text-xs text-slate-300 max-w-3xl leading-relaxed">
-              当前不展示任何虚假持仓、模拟净值或伪造交易日志。下方两位跟踪大神（#15 与 #7）已直连 Hyperliquid 主网实时拉取真实链上净值与持仓；若需查询您的真实账户或启动演习/实盘跟单，请连接主地址或按部署指南写入服务端 .env。
+              当前不展示任何虚假持仓、模拟净值或伪造交易日志。下方两位跟踪大神（#15 与 #7）已直连 Hyperliquid 主网实时拉取真实链上净值与持仓；若需查询您的真实账户或启动演习/实盘跟单，请点击右侧按钮连接主地址。
             </p>
           </div>
           <div className="flex items-center gap-3 shrink-0">
@@ -43,14 +92,6 @@ export function OverviewView({
             >
               <KeyRound className="w-3.5 h-3.5" />
               连接钱包地址
-            </button>
-            <button
-              type="button"
-              onClick={onGoDeploy}
-              className="px-4 py-2 rounded-lg bg-white/5 hover:bg-white/10 border border-white/10 text-xs font-medium text-slate-200 inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors"
-            >
-              <Terminal className="w-3.5 h-3.5" />
-              服务器一键部署
             </button>
           </div>
         </section>
@@ -100,6 +141,47 @@ export function OverviewView({
           </div>
         </section>
       )}
+
+      {/* Real-time Health and Engine Monitoring Strip */}
+      <section className="bg-[#101622] border border-white/10 rounded-xl p-4 flex flex-wrap items-center justify-between gap-3 text-xs">
+        <div className="flex flex-wrap items-center gap-3">
+          <div className="flex items-center gap-2">
+            <span className="w-2 h-2 rounded-full bg-emerald-400" />
+            <span className="text-slate-200 font-medium">心跳状态: {status.engineHeartbeat}</span>
+          </div>
+          <span aria-hidden="true" className="text-slate-600">·</span>
+          <div className="text-slate-300">
+            <span>12s REST 补漏巡检: </span>
+            <span className="font-mono text-emerald-300">{status.lastRestPollTime}</span>
+          </div>
+          <span aria-hidden="true" className="text-slate-600">·</span>
+          <div className="text-slate-300">
+            <span>WebSocket: </span>
+            <span className={status.wsConnected ? 'text-emerald-300 font-medium' : 'text-amber-300 font-medium'}>
+              {status.wsConnected ? '实时订阅活跃' : '备用 (REST 12s 轮询兜底中)'}
+            </span>
+          </div>
+          <span aria-hidden="true" className="text-slate-600">·</span>
+          <div className="text-slate-300">
+            <span>Telegram 推送: </span>
+            <span className={status.notifyChannels?.telegram ? 'text-emerald-300' : 'text-slate-400'}>
+              {status.notifyChannels?.telegram ? '已配置' : '未配置'}
+            </span>
+          </div>
+        </div>
+
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            onClick={() => void handleTestNotify()}
+            disabled={testingNotify}
+            className="px-3 py-1.5 rounded-lg bg-blue-500/15 hover:bg-blue-500/25 border border-blue-500/30 text-xs font-medium text-blue-300 inline-flex items-center gap-1.5 whitespace-nowrap transition-colors"
+          >
+            <Bell className="w-3.5 h-3.5" />
+            {testingNotify ? '正在发送测试...' : '测试 Telegram / 手机推送'}
+          </button>
+        </div>
+      </section>
 
       {/* 4-Column KPI Strip */}
       <section className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-4">

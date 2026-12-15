@@ -1,14 +1,13 @@
 import { useCallback, useEffect, useState } from 'react';
 import { RefreshCw } from 'lucide-react';
 import { AuthGate } from './components/AuthGate';
-import { DeployGuideView } from './components/DeployGuideView';
 import { LeadersDetailView } from './components/LeadersDetailView';
 import { LogsView } from './components/LogsView';
 import { OverviewView } from './components/OverviewView';
 import { WalletConfigModal } from './components/WalletConfigModal';
 import type { AuthStatus, ConsoleStatus } from './types/console';
 
-type ActiveTab = 'overview' | 'leaders' | 'logs' | 'deploy';
+type ActiveTab = 'overview' | 'leaders' | 'logs';
 
 export default function App() {
   const [authStatus, setAuthStatus] = useState<AuthStatus | null>(null);
@@ -149,7 +148,6 @@ export default function App() {
     { id: 'overview', label: '总览控制台' },
     { id: 'leaders', label: '大神实时仓位' },
     { id: 'logs', label: '运行日志' },
-    { id: 'deploy', label: 'GitHub与一键部署' },
   ];
 
   return (
@@ -201,7 +199,7 @@ export default function App() {
         {/* Mobile navigation row */}
         <nav
           aria-label="移动端导航"
-          className="md:hidden border-t border-white/8 px-3 py-2 grid grid-cols-4 gap-1.5"
+          className="md:hidden border-t border-white/8 px-3 py-2 grid grid-cols-3 gap-1.5"
         >
           {navItems.map((item) => (
             <button
@@ -214,7 +212,7 @@ export default function App() {
                   : 'text-slate-400 hover:text-slate-100 bg-white/5'
               }`}
             >
-              {item.id === 'deploy' ? '部署指南' : item.label}
+              {item.label}
             </button>
           ))}
         </nav>
@@ -249,18 +247,17 @@ export default function App() {
         ) : activeTab === 'overview' ? (
           <OverviewView
             status={status}
+            token={token}
             onOpenWalletModal={() => setWalletModalOpen(true)}
-            onGoDeploy={() => setActiveTab('deploy')}
             onToggleLeader={(addr) => void handleToggleLeader(addr)}
             onToggleGlobalPause={() => void handleToggleGlobalPause()}
             onEmergencyCloseAll={() => setConfirmCloseOpen(true)}
+            onStatusUpdated={(next) => setStatus(next)}
           />
         ) : activeTab === 'leaders' ? (
           <LeadersDetailView leaders={status.leaders} />
-        ) : activeTab === 'logs' ? (
-          <LogsView logs={status.logs} />
         ) : (
-          <DeployGuideView token={token} />
+          <LogsView logs={status.logs} status={status} />
         )}
       </main>
 

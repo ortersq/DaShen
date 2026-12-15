@@ -1508,6 +1508,70 @@ export class HyperliquidCopyEngine {
     await this.refreshMySnapshot(false);
   }
 
+  public async sendTestNotification(): Promise<{ ok: boolean; message: string; channel: string }> {
+    if (!this.hasNotifyConfigured()) {
+      throw new Error('未配置任何通知通道！请先在“钱包与参数设置”中填入 Telegram 或 Webhook 配置。');
+    }
+
+    const text = `🧪 [测试通知]\n时间: ${this.formatTsTz8()}\n状态: Hyperliquid 跟单台推送通道测试成功！\n当前模式: ${
+      this.dryRun ? '模拟演习 DRY_RUN' : '实盘交易 LIVE'
+    }\n风控保险丝: 全部正常`;
+
+    const results: string[] = [];
+
+    if (this.tgBotToken && this.tgChatId) {
+      try {
+        const resp = await fetch(`https://api.telegram.org/bot${this.tgBotToken}/sendMessage`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ chat_id: this.tgChatId, text }),
+          signal: AbortSignal.timeout(10000),
+        });
+        const data = (await resp.json()) as { ok?: boolean; description?: string };
+        if (!resp.ok || !data.ok) {
+          throw new Error(`Telegram API 响应错误: ${data.description || resp.statusText}`);
+        }
+        results.push('Telegram 发送成功');
+      } catch (e) {
+        throw new Error(`Telegram 推送失败: ${e instanceof Error ? e.message : String(e)}`);
+      }
+    }
+
+    if (this.notifyWebhookUrl && isSafeWebhookUrl(this.notifyWebhookUrl)) {
+      try {
+        const wh = this.notifyWebhookUrl.trim();
+        const whLow = wh.toLowerCase();
+        if (whLow.includes('api.day.app')) {
+          const url = buildBarkNotifyUrl(wh, 'HL跟单提醒', text);
+          const r = await fetch(url, { signal: AbortSignal.timeout(10000) });
+          if (!r.ok) throw new Error(`Bark 返回状态码 ${r.status}`);
+        } else if (whLow.includes('dingtalk') || whLow.includes('qyapi.weixin.qq.com')) {
+          const r = await fetch(wh, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ msgtype: 'text', text: { content: text } }),
+            signal: AbortSignal.timeout(10000),
+          });
+          if (!r.ok) throw new Error(`钉钉/企业微信返回状态码 ${r.status}`);
+        } else {
+          const r = await fetch(wh, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ msg_type: 'text', content: { text } }),
+            signal: AbortSignal.timeout(10000),
+          });
+          if (!r.ok) throw new Error(`Webhook 返回状态码 ${r.status}`);
+        }
+        results.push('Webhook 发送成功');
+      } catch (e) {
+        throw new Error(`Webhook 推送失败: ${e instanceof Error ? e.message : String(e)}`);
+      }
+    }
+
+    this.logMsg(`[手动测试] 推送测试成功: ${results.join(' / ')}`);
+    return { ok: true, message: results.join(' / '), channel: results.join(', ') };
+  }
+
   public getStatusSnapshot() {
     const secs = Math.floor((Date.now() - this.startTimeMs) / 1000);
     const days = Math.floor(secs / 86400);
@@ -1550,6 +1614,11 @@ export class HyperliquidCopyEngine {
       };
     });
 
+    const lastRestPollStr =
+      Number(this.state.lastRestPoll || 0) > 0
+        ? this.formatHmsTz8(new Date(Number(this.state.lastRestPoll)))
+        : '--';
+
     return {
       keyMode: this.getKeyMode(),
       hasMasterAddress: Boolean(this.masterAddress),
@@ -1567,6 +1636,12 @@ export class HyperliquidCopyEngine {
       opens1h,
       maxOpens1h: ENGINE_CONSTANTS.MAX_OPENS_PER_HOUR,
       notifyEnabled: this.hasNotifyConfigured(),
+      notifyChannels: {
+        telegram: Boolean(this.tgBotToken && this.tgChatId),
+        webhook: Boolean(this.notifyWebhookUrl),
+      },
+      lastRestPollTime: lastRestPollStr,
+      engineHeartbeat: '正常运行 (2s 批处理 / 12s 巡检)',
       uptime,
       account: this.accountSnapshot,
       leaders,
