@@ -17,12 +17,15 @@ import {
   L15_ADDR,
   L7_ADDR,
   LEADERS,
+  buildLeaderFillKey,
+  calculateFilledSizeFromOrderStatus,
   aggregateBatchFills,
   buildBarkNotifyUrl,
   compute24hNetInflow,
   computeSafeLeaderRatio,
   determineAutoWeights,
   floorSize,
+  restPollStartTime,
   roundHlPrice,
   shouldAdvanceRestPoll,
   type FillEvent,
@@ -376,14 +379,12 @@ export class HyperliquidCopyEngine {
 
     const nowMs = Date.now();
     const prevPollMs = Number(this.state.lastRestPoll || 0);
+    this.minSessionIngestMs = restPollStartTime(prevPollMs, nowMs);
     if (prevPollMs > 0 && nowMs >= prevPollMs) {
-      // Do not discard fills just because downtime exceeded 15 minutes.
-      // The REST poller will resume from the last durable cursor with overlap.
+      // Resume from the last durable cursor regardless of downtime duration.
       this.state.lastRestPoll = prevPollMs;
-      this.minSessionIngestMs = Math.max(0, prevPollMs - 120000);
     } else {
       this.state.lastRestPoll = nowMs;
-      this.minSessionIngestMs = nowMs;
     }
   }
 
@@ -776,6 +777,7 @@ export class HyperliquidCopyEngine {
       totalNtl = this.accountSnapshot.notional ?? 0;
       upnl = this.accountSnapshot.upnl ?? 0;
       if (!spotOk && this.accountSnapshot.configured) {
+        this.accountSnapshotComplete = false;
         return {
           equity: this.accountSnapshot.equity ?? 0,
           notional: totalNtl,
@@ -997,7 +999,7 @@ export class HyperliquidCopyEngine {
     const tid = String(fill.tid ?? '');
     if (!tid) return;
     if (Number(fill.time ?? 0) < this.minSessionIngestMs) return;
-    const fillKey = `${leader}::${tid}`;
+    const fillKey = buildLeaderFillKey(leader, tid);
     if (fillKey in this.state.processedTids || tid in this.state.processedTids) return; // legacy state-file compatibility
     if (this.seenTids.has(fillKey)) return;
 
@@ -1016,7 +1018,7 @@ export class HyperliquidCopyEngine {
     const nowMs = Date.now();
     for (const f of fills) {
       const tid = String(f.tid ?? '');
-      if (tid) this.state.processedTids[`${leader}::${tid}`] = nowMs;
+      if (tid) this.state.processedTids[buildLeaderFillKey(leader, tid)] = nowMs;
     }
   }
 
@@ -1052,15 +1054,13 @@ export class HyperliquidCopyEngine {
       const result = await this.infoClient.orderStatus({ user: this.masterAddress, oid: cloid });
       if (result.status !== 'order') return null;
 
-      const lifecycle = result.order.status;
-      if (lifecycle === 'open' || lifecycle === 'triggered') return null;
-
       const order = result.order.order as unknown as { origSz?: string; sz?: string };
-      const originalSz = Number(order.origSz ?? requestedSz);
-      const remainingSz = Number(order.sz ?? 0);
-      if (lifecycle === 'filled') return requestedSz;
-      if (!Number.isFinite(originalSz) || !Number.isFinite(remainingSz)) return null;
-      return Math.max(0, Math.min(requestedSz, originalSz - remainingSz));
+      return calculateFilledSizeFromOrderStatus(
+        requestedSz,
+        result.order.status,
+        order.origSz,
+        order.sz
+      );
     } catch {
       return null;
     }
@@ -1089,7 +1089,7 @@ export class HyperliquidCopyEngine {
     }
 
     for (const tid of intent.fillTids) {
-      if (tid) this.state.processedTids[`${intent.leader}::${tid}`] = Date.now();
+      if (tid) this.state.processedTids[buildLeaderFillKey(intent.leader, tid)] = Date.now();
     }
     delete this.state.inFlightOrders[key];
   }
@@ -1115,7 +1115,7 @@ export class HyperliquidCopyEngine {
         this.logMsg(`[订单恢复] ${intent.coin} CLOID=${intent.cloid} 已核实成交 ${filledSz}/${intent.requestedSz}`);
       }
       for (const tid of intent.fillTids) {
-        this.state.processedTids[`${intent.leader}::${tid}`] = Date.now();
+        this.state.processedTids[buildLeaderFillKey(intent.leader, tid)] = Date.now();
       }
       this.saveState();
     }
