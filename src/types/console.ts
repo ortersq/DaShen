@@ -152,3 +152,19 @@ export interface DetailedTradesResponse {
   trades: DetailedTradeFill[];
   error?: string;
 }
+import {
+  type Leader1yStats,
+  type AlignedTimelineRow,
+  type SimulatedPortfolioPoint,
+} from '../engine/performanceCurve';
+
+export interface LeaderPerformance1yResponse {
+  ok: boolean;
+  cachedAt: number;
+  cachedAtStr: string;
+  startMs: number;
+  endMs: number;
+  leaders: Leader1yStats[];
+  timeline: AlignedTimelineRow[];
+  error?: string;
+}

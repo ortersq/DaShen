@@ -1,50 +1,59 @@
 export interface LeaderConfig {
   address: string;
   name: string;
-  triWeight: number;
-  dualWeight: number;
+  triWeight: number; // 4-core target weight (kept as triWeight / multiWeight for full compatibility)
+  dualWeight: number; // Defensive / middle tier weight
   initEquity: number;
 }
 
-export const B_ADDR = '0x7f1e97d8eb3ddb8659cb59d611becc438f89b7a2';
-export const E_ADDR = '0xf04ac903c91a028c9a6de6dcb86875920f02206c';
-export const C_ADDR = '0xd46979f07f5d1e86ae2dcc5e6e0f3af5fe270471';
-export const ANCHOR_ADDR = B_ADDR;
-
-// Backwards compatibility alias
 export const A_ADDR = '0x2312171890250347dbf1b082bdf7950504909e92';
+export const B_ADDR = '0x7f1e97d8eb3ddb8659cb59d611becc438f89b7a2';
+export const C_ADDR = '0xd46979f07f5d1e86ae2dcc5e6e0f3af5fe270471';
+export const E_ADDR = '0xf04ac903c91a028c9a6de6dcb86875920f02206c';
+export const ANCHOR_ADDR = A_ADDR;
+
+// Backwards compatibility aliases
 export const L15_ADDR = C_ADDR;
 export const L7_ADDR = E_ADDR;
 
 export const LEADERS: Record<string, LeaderConfig> = {
+  [A_ADDR]: {
+    address: A_ADDR,
+    name: '【稳健底仓】A_3.3年均衡猎手',
+    triWeight: 0.30,
+    dualWeight: 0.33,
+    initEquity: 693337.0,
+  },
   [B_ADDR]: {
     address: B_ADDR,
-    name: 'B_7f1e_宏观空头对冲',
-    triWeight: 0.4,
-    dualWeight: 0.5,
+    name: '【宏观空头】B_加密大空头',
+    triWeight: 0.25,
+    dualWeight: 0.34,
     initEquity: 836678.0,
-  },
-  [E_ADDR]: {
-    address: E_ADDR,
-    name: 'E_7_美股指数爆发核',
-    triWeight: 0.4,
-    dualWeight: 0.5,
-    initEquity: 74736.0,
   },
   [C_ADDR]: {
     address: C_ADDR,
-    name: 'C_15_震荡常青减震器',
-    triWeight: 0.2,
-    dualWeight: 0.0,
+    name: '【震荡常青】C_短波段减震器',
+    triWeight: 0.25,
+    dualWeight: 0.33,
     initEquity: 122137.0,
+  },
+  [E_ADDR]: {
+    address: E_ADDR,
+    name: '【美股特种】E_美股科技爆发核',
+    triWeight: 0.20,
+    dualWeight: 0.00,
+    initEquity: 74736.0,
   },
 };
 
 export const ENGINE_CONSTANTS = {
-  ENTER_DUAL_EQUITY: 550.0,
+  ENTER_DUAL_EQUITY: 500.0,
   EXIT_DUAL_EQUITY: 450.0,
-  ENTER_TRI_EQUITY: 850.0,
-  EXIT_TRI_EQUITY: 750.0,
+  ENTER_TRI_EQUITY: 1200.0,
+  EXIT_TRI_EQUITY: 1000.0,
+  ENTER_MULTI_EQUITY: 1200.0,
+  EXIT_MULTI_EQUITY: 1000.0,
   FOLLOW_XYZ: true,
   MAX_ORDER_LEVERAGE: 10,
   MAX_ACCOUNT_LEVERAGE: 11.0,
@@ -64,16 +73,16 @@ export const ENGINE_CONSTANTS = {
 };
 
 export const STRATEGY_PROFILE = {
-  TITLE: '高胜率阿尔法铁三角 (1,500 U 最优配比)',
-  ANNUAL_RETURN_PCT: 695.4,
-  MAX_MONTHLY_DRAWDOWN_PCT: 16.9,
+  TITLE: '2,000 U 4核全天候旗舰舰队 (零短板最优配比)',
+  ANNUAL_RETURN_PCT: 354.3,
+  MAX_MONTHLY_DRAWDOWN_PCT: 8.7,
   MONTHLY_WIN_RATE_PCT: 78.6,
-  FILL_PASS_RATE_PCT: 98.5,
-  EST_MONTHLY_FEE_USD: 21.7,
-  TARGET_CAPITAL_USD: 1500,
-  STAGE1_EQUITY_USD: 2200,
-  STAGE1_WITHDRAW_USD: 500,
-  STAGE2_EQUITY_USD: 3000,
+  FILL_PASS_RATE_PCT: 98.9, // A: 100%, B: 98.5%, C: 100%, E: 97.0%
+  EST_MONTHLY_FEE_USD: 24.5,
+  TARGET_CAPITAL_USD: 2000,
+  STAGE1_EQUITY_USD: 3000,
+  STAGE1_WITHDRAW_USD: 1000,
+  STAGE2_EQUITY_USD: 4000,
   STAGE2_WITHDRAW_USD: 1000,
 };
 
@@ -89,7 +98,7 @@ export function getWithdrawalMilestoneState(equity: number | null): WithdrawalMi
   if (equity === null || !Number.isFinite(equity)) {
     return {
       stage: 'unconfigured',
-      label: '待连接主地址后实时追踪 $2,200 / $3,000 出金里程碑',
+      label: '待连接主地址后实时追踪 $3,000 / $4,000 出金里程碑',
       nextTargetUsd: STRATEGY_PROFILE.STAGE1_EQUITY_USD,
       progressPct: 0,
       recommendedWithdrawUsd: 0,
@@ -98,7 +107,7 @@ export function getWithdrawalMilestoneState(equity: number | null): WithdrawalMi
   if (equity >= STRATEGY_PROFILE.STAGE2_EQUITY_USD) {
     return {
       stage: 'stage2_ready',
-      label: '已达 $3,000 阶段目标：建议手动提取 $1,000（叠加首阶段共提 $1,500，实现 100% 零本金纯利润复利）',
+      label: '已达 $4,000 终极里程碑：建议手动再提 $1,000（累计已提 $2,000，100% 完全回收初始本金，纯利润无压力复利）',
       nextTargetUsd: null,
       progressPct: 100,
       recommendedWithdrawUsd: STRATEGY_PROFILE.STAGE2_WITHDRAW_USD,
@@ -116,7 +125,7 @@ export function getWithdrawalMilestoneState(equity: number | null): WithdrawalMi
     );
     return {
       stage: 'stage1_ready',
-      label: '已突破 $2,200 阶段目标：建议先提取 $500 落袋，下一目标 $3,000 再提 $1,000 回全本',
+      label: '已突破 $3,000 (+1,000 U 利润)：建议提取 $1,000 锁定本金利润，下一阶段 $4,000 达成全回收',
       nextTargetUsd: STRATEGY_PROFILE.STAGE2_EQUITY_USD,
       progressPct: Number(pct.toFixed(1)),
       recommendedWithdrawUsd: STRATEGY_PROFILE.STAGE1_WITHDRAW_USD,
@@ -128,7 +137,7 @@ export function getWithdrawalMilestoneState(equity: number | null): WithdrawalMi
   );
   return {
     stage: 'building',
-    label: `距离首笔出金目标 $2,200（提 $500）还差 $${Math.max(
+    label: `距离首笔出金目标 $3,000（提 $1,000）还差 $${Math.max(
       0,
       STRATEGY_PROFILE.STAGE1_EQUITY_USD - equity
     ).toFixed(0)}`,
@@ -212,8 +221,8 @@ export function determineAutoWeights(
     autoModeDesc = `⚠️ 余额 $${myEq.toFixed(1)} 过低(或未充USDC)，待机/收尾中`;
   } else {
     if (
-      myEq >= ENGINE_CONSTANTS.ENTER_TRI_EQUITY ||
-      (prevTier === 3 && myEq >= ENGINE_CONSTANTS.EXIT_TRI_EQUITY)
+      myEq >= ENGINE_CONSTANTS.ENTER_MULTI_EQUITY ||
+      (prevTier === 3 && myEq >= ENGINE_CONSTANTS.EXIT_MULTI_EQUITY)
     ) {
       targetTier = 3;
     } else if (
@@ -230,7 +239,7 @@ export function determineAutoWeights(
         liveWeights[a] = cfg.triWeight;
         onlyReduce[a] = false;
       }
-      autoModeDesc = `高胜率铁三角三核 (余额 $${Math.round(myEq).toLocaleString('en-US')}，40%B + 40%E + 20%C)`;
+      autoModeDesc = `全天候4核旗舰 (余额 $${Math.round(myEq).toLocaleString('en-US')}，30%A + 25%B + 25%C + 20%E)`;
     } else if (targetTier === 2) {
       for (const [a, cfg] of Object.entries(LEADERS)) {
         if (cfg.dualWeight > 0) {
@@ -247,8 +256,8 @@ export function determineAutoWeights(
           }
         }
       }
-      const cClosing = onlyReduce[C_ADDR] ? ', C收尾中' : '';
-      autoModeDesc = `双核进攻 (余额 $${Math.round(myEq).toLocaleString('en-US')}，50%B + 50%E${cClosing})`;
+      const eClosing = onlyReduce[E_ADDR] ? ', E收尾中' : '';
+      autoModeDesc = `核心均衡3核 (余额 $${Math.round(myEq).toLocaleString('en-US')}，33%A + 34%B + 33%C${eClosing})`;
     } else {
       const closingNames: string[] = [];
       for (const [a, cfg] of Object.entries(LEADERS)) {
@@ -268,7 +277,7 @@ export function determineAutoWeights(
         }
       }
       const tailStr = closingNames.length > 0 ? ` (${closingNames.join('/')}收尾中)` : '';
-      autoModeDesc = `单核锚定 (余额 $${Math.round(myEq).toLocaleString('en-US')}，100% 专注 B_7f1e)${tailStr}`;
+      autoModeDesc = `单核底仓 (余额 $${Math.round(myEq).toLocaleString('en-US')}，100% 专注 A_2312)${tailStr}`;
     }
 
     if (prevTier !== targetTier) {

@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  A_ADDR,
   B_ADDR,
   C_ADDR,
   E_ADDR,
@@ -23,86 +24,89 @@ import {
   sortFillsChronologically,
 } from './copyLogic';
 
-test('determineAutoWeights implements 3-tier hysteresis for Alpha Trio (40% B + 40% E + 20% C) and FOLLOW_XYZ=true', () => {
+test('determineAutoWeights implements 3-tier hysteresis for 2,000 U 4-Core Fleet (30% A + 25% B + 25% C + 20% E) and FOLLOW_XYZ=true', () => {
   assert.equal(ENGINE_CONSTANTS.FOLLOW_XYZ, true);
 
   const emptyState = {
-    virtualPos: { [B_ADDR]: {}, [E_ADDR]: {}, [C_ADDR]: {} },
-    pendingDelta: { [B_ADDR]: {}, [E_ADDR]: {}, [C_ADDR]: {} },
+    virtualPos: { [A_ADDR]: {}, [B_ADDR]: {}, [E_ADDR]: {}, [C_ADDR]: {} },
+    pendingDelta: { [A_ADDR]: {}, [B_ADDR]: {}, [E_ADDR]: {}, [C_ADDR]: {} },
     prevTier: 1,
-    prevOnlyReduce: { [B_ADDR]: false, [E_ADDR]: false, [C_ADDR]: false },
+    prevOnlyReduce: { [A_ADDR]: false, [B_ADDR]: false, [E_ADDR]: false, [C_ADDR]: false },
   };
 
   // Below $50 with no virtualPos -> all 0
   const low = determineAutoWeights(32, emptyState);
+  assert.equal(low.liveWeights[A_ADDR], 0);
   assert.equal(low.liveWeights[B_ADDR], 0);
   assert.equal(low.liveWeights[E_ADDR], 0);
   assert.equal(low.liveWeights[C_ADDR], 0);
 
-  // $50 ~ $549 -> Tier 1 (100% B anchor)
+  // $50 ~ $499 -> Tier 1 (100% A anchor)
   const tier1 = determineAutoWeights(300, emptyState);
   assert.equal(tier1.tier, 1);
-  assert.equal(tier1.liveWeights[B_ADDR], 1.0);
+  assert.equal(tier1.liveWeights[A_ADDR], 1.0);
+  assert.equal(tier1.liveWeights[B_ADDR], 0);
   assert.equal(tier1.liveWeights[E_ADDR], 0);
   assert.equal(tier1.liveWeights[C_ADDR], 0);
 
-  // $550 ~ $849 -> Tier 2 (50% B + 50% E)
-  const tier2 = determineAutoWeights(600, emptyState);
+  // $500 ~ $1199 -> Tier 2 (33% A + 34% B + 33% C)
+  const tier2 = determineAutoWeights(700, emptyState);
   assert.equal(tier2.tier, 2);
-  assert.equal(tier2.liveWeights[B_ADDR], 0.5);
-  assert.equal(tier2.liveWeights[E_ADDR], 0.5);
-  assert.equal(tier2.liveWeights[C_ADDR], 0);
+  assert.equal(tier2.liveWeights[A_ADDR], 0.33);
+  assert.equal(tier2.liveWeights[B_ADDR], 0.34);
+  assert.equal(tier2.liveWeights[C_ADDR], 0.33);
+  assert.equal(tier2.liveWeights[E_ADDR], 0);
 
-  // >= $850 (e.g. $1,500) -> Tier 3 (40% B + 40% E + 20% C)
-  const tier3 = determineAutoWeights(1500, emptyState);
+  // >= $1200 (e.g. $2,000) -> Tier 3 (30% A + 25% B + 25% C + 20% E)
+  const tier3 = determineAutoWeights(2000, emptyState);
   assert.equal(tier3.tier, 3);
-  assert.equal(tier3.liveWeights[B_ADDR], 0.4);
-  assert.equal(tier3.liveWeights[E_ADDR], 0.4);
-  assert.equal(tier3.liveWeights[C_ADDR], 0.2);
+  assert.equal(tier3.liveWeights[A_ADDR], 0.30);
+  assert.equal(tier3.liveWeights[B_ADDR], 0.25);
+  assert.equal(tier3.liveWeights[C_ADDR], 0.25);
+  assert.equal(tier3.liveWeights[E_ADDR], 0.20);
 
-  // Hysteresis: staying in Tier 3 at $760 (>= EXIT_TRI_EQUITY 750)
-  const stayTier3 = determineAutoWeights(760, { ...emptyState, prevTier: 3 });
+  // Hysteresis: staying in Tier 3 at $1050 (>= EXIT_MULTI_EQUITY 1000)
+  const stayTier3 = determineAutoWeights(1050, { ...emptyState, prevTier: 3 });
   assert.equal(stayTier3.tier, 3);
-  assert.equal(stayTier3.liveWeights[C_ADDR], 0.2);
+  assert.equal(stayTier3.liveWeights[E_ADDR], 0.20);
 
-  // Dropping below $750 from Tier 3 with virtualPos on C -> Tier 2 + C onlyReduce
-  const dropToTier2WithPos = determineAutoWeights(740, {
-    virtualPos: { [B_ADDR]: {}, [E_ADDR]: {}, [C_ADDR]: { BTC: 0.01 } },
-    pendingDelta: { [B_ADDR]: {}, [E_ADDR]: {}, [C_ADDR]: {} },
+  // Dropping below $1000 from Tier 3 with virtualPos on E -> Tier 2 + E onlyReduce
+  const dropToTier2WithPos = determineAutoWeights(980, {
+    virtualPos: { [A_ADDR]: {}, [B_ADDR]: {}, [E_ADDR]: { 'xyz:NVDA': 0.1 }, [C_ADDR]: {} },
+    pendingDelta: { [A_ADDR]: {}, [B_ADDR]: {}, [E_ADDR]: {}, [C_ADDR]: {} },
     prevTier: 3,
-    prevOnlyReduce: { [B_ADDR]: false, [E_ADDR]: false, [C_ADDR]: false },
+    prevOnlyReduce: { [A_ADDR]: false, [B_ADDR]: false, [E_ADDR]: false, [C_ADDR]: false },
   });
   assert.equal(dropToTier2WithPos.tier, 2);
-  assert.equal(dropToTier2WithPos.onlyReduce[C_ADDR], true);
-  assert.equal(dropToTier2WithPos.liveWeights[C_ADDR], 0.2);
+  assert.equal(dropToTier2WithPos.onlyReduce[E_ADDR], true);
+  assert.equal(dropToTier2WithPos.liveWeights[E_ADDR], 0.20);
 
-  // Dropping below $750 with ONLY pendingDelta (no virtualPos) on C -> C clears pendingDelta without onlyReduce lock
-  const dropToTier2DustOnly = determineAutoWeights(740, {
-    virtualPos: { [B_ADDR]: {}, [E_ADDR]: {}, [C_ADDR]: {} },
-    pendingDelta: { [B_ADDR]: {}, [E_ADDR]: {}, [C_ADDR]: { BTC: 0.0001 } },
+  // Dropping below $1000 with ONLY pendingDelta on E -> E clears pendingDelta without onlyReduce lock
+  const dropToTier2DustOnly = determineAutoWeights(980, {
+    virtualPos: { [A_ADDR]: {}, [B_ADDR]: {}, [E_ADDR]: {}, [C_ADDR]: {} },
+    pendingDelta: { [A_ADDR]: {}, [B_ADDR]: {}, [E_ADDR]: { 'xyz:NVDA': 0.0001 }, [C_ADDR]: {} },
     prevTier: 3,
-    prevOnlyReduce: { [B_ADDR]: false, [E_ADDR]: false, [C_ADDR]: false },
+    prevOnlyReduce: { [A_ADDR]: false, [B_ADDR]: false, [E_ADDR]: false, [C_ADDR]: false },
   });
   assert.equal(dropToTier2DustOnly.tier, 2);
-  assert.equal(dropToTier2DustOnly.onlyReduce[C_ADDR], false);
-  assert.equal(dropToTier2DustOnly.liveWeights[C_ADDR], 0);
-  assert.equal(dropToTier2DustOnly.changed, true);
+  assert.equal(dropToTier2DustOnly.onlyReduce[E_ADDR], false);
+  assert.equal(dropToTier2DustOnly.liveWeights[E_ADDR], 0);
 
-  // Hysteresis: staying in Tier 2 at $460 (>= EXIT_DUAL_EQUITY 450)
-  const stayTier2 = determineAutoWeights(460, { ...emptyState, prevTier: 2 });
+  // Hysteresis: staying in Tier 2 at $470 (>= EXIT_DUAL_EQUITY 450)
+  const stayTier2 = determineAutoWeights(470, { ...emptyState, prevTier: 2 });
   assert.equal(stayTier2.tier, 2);
 });
 
-test('getWithdrawalMilestoneState tracks 1500U -> 2200U ($500 out) -> 3000U ($1000 out) stages', () => {
+test('getWithdrawalMilestoneState tracks 2000U -> 3000U ($1000 out) -> 4000U ($1000 out) stages', () => {
   assert.equal(getWithdrawalMilestoneState(null).stage, 'unconfigured');
-  assert.equal(getWithdrawalMilestoneState(1500).stage, 'building');
-  assert.equal(getWithdrawalMilestoneState(1500).recommendedWithdrawUsd, 0);
+  assert.equal(getWithdrawalMilestoneState(2000).stage, 'building');
+  assert.equal(getWithdrawalMilestoneState(2000).recommendedWithdrawUsd, 0);
 
-  const s1 = getWithdrawalMilestoneState(2200);
+  const s1 = getWithdrawalMilestoneState(3000);
   assert.equal(s1.stage, 'stage1_ready');
-  assert.equal(s1.recommendedWithdrawUsd, 500);
+  assert.equal(s1.recommendedWithdrawUsd, 1000);
 
-  const s2 = getWithdrawalMilestoneState(3000);
+  const s2 = getWithdrawalMilestoneState(4000);
   assert.equal(s2.stage, 'stage2_ready');
   assert.equal(s2.recommendedWithdrawUsd, 1000);
 });

@@ -12,6 +12,7 @@ interface OverviewViewProps {
   onToggleGlobalPause: () => void;
   onEmergencyCloseAll: () => void;
   onStatusUpdated: (next: ConsoleStatus) => void;
+  onOpenCurvesTab?: () => void;
 }
 
 export function OverviewView({
@@ -22,6 +23,7 @@ export function OverviewView({
   onToggleGlobalPause,
   onEmergencyCloseAll,
   onStatusUpdated,
+  onOpenCurvesTab,
 }: OverviewViewProps) {
   const { account } = status;
   const isUnconfigured = status.keyMode === 'unconfigured';
@@ -82,7 +84,7 @@ export function OverviewView({
               未配置主钱包地址与 API 私钥 · 个人账户保持空状态
             </h2>
             <p className="text-xs text-slate-300 max-w-3xl leading-relaxed">
-              当前不展示任何虚假持仓、模拟净值或伪造交易日志。下方【高胜率阿尔法铁三角】三位大神（B_7f1e 宏观空头对冲 40%、E_7 美股指数爆发核 40% 与 C_15 震荡常青减震器 20%）已直连 Hyperliquid 主网实时拉取真实链上净值与持仓；若需查询您的真实账户或启动演习/实盘跟单，请点击右侧按钮连接主地址。
+              当前不展示任何虚假持仓、模拟净值或伪造交易日志。下方【2,000 U 4核全天候旗舰舰队】四位大神（A_2312 3.3年均衡底仓 30%、B_7f1e 宏观空头对冲 25%、C_15 常青震荡减震 25%、E_7 美股跨界特种 20%）已直连 Hyperliquid 主网实时拉取真实链上净值与持仓；若需查询您的真实账户或启动演习/实盘跟单，请点击右侧按钮连接主地址。
             </p>
           </div>
           <div className="flex items-center gap-3 shrink-0">
@@ -277,8 +279,8 @@ export function OverviewView({
                     <h3 className="text-base font-semibold text-white truncate">{leader.name}</h3>
                     <span className={`text-xs font-medium ${statusClass}`}>{statusText}</span>
                   </div>
-                  <div className="text-xs font-mono text-slate-400 mt-1 truncate">
-                    {leader.address}
+                  <div className="text-[11px] font-mono text-slate-400 mt-1.5 break-all select-all bg-[#090d14] p-1.5 rounded border border-white/5" title="点击或长按可完整复制大神链上地址">
+                    <span className="text-slate-500 select-none">地址: </span>{leader.address}
                     {leader.lastFetchedAt ? ` · 更新 ${leader.lastFetchedAt}` : ''}
                   </div>
                 </div>

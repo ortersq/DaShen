@@ -32,41 +32,47 @@ WEB_HOST = "127.0.0.1"  # 默认仅本机/SSH隧道安全访问；若要手机�
 WEB_PORT = 8080
 WEB_PASSWORD = "请改成你的复杂密码123"     # 务必修改为强密码！
 
-# 高胜率阿尔法铁三角 (1,500 U 最优配比：预期扣费年化 +695.4% | 最大月度连撤 16.9% | 月度胜率 78.6% | 3秒直通率 98.5%)
-B_ADDR = "0x7f1e97d8eb3ddb8659cb59d611becc438f89b7a2"   # 404天 宏观加密大空头 (40% = $600)
-E_ADDR = "0xf04ac903c91a028c9a6de6dcb86875920f02206c"   # #7 美股指数与科技高频猎手 (40% = $600)
-C_ADDR = "0xd46979f07f5d1e86ae2dcc5e6e0f3af5fe270471"   # 474天 #15 纯加密震荡常青减震器 (20% = $300)
-ANCHOR_ADDR = B_ADDR                                    # 极端低余额单核锚定核心
-A_ADDR = "0x2312171890250347dbf1b082bdf7950504909e92"   # 向后兼容保留常量（未参与当前铁三角调度）
+# 2,000 U 4核全天候旗舰舰队 (预期扣费年化 +354.3% | 最大月度连撤 8.7% | 月度胜率 78.6% | 直通率 98.9%)
+A_ADDR = "0x2312171890250347dbf1b082bdf7950504909e92"   # A: 3.3年均衡底仓 (30% / $600)
+B_ADDR = "0x7f1e97d8eb3ddb8659cb59d611becc438f89b7a2"   # B: 宏观空头对冲 (25% / $500)
+C_ADDR = "0xd46979f07f5d1e86ae2dcc5e6e0f3af5fe270471"   # C: 常青震荡减震 (25% / $500)
+E_ADDR = "0xf04ac903c91a028c9a6de6dcb86875920f02206c"   # E: 美股跨界特种 (20% / $400)
+ANCHOR_ADDR = A_ADDR                                     # 极端低余额单核锚定核心
 
 LEADERS = {
+    A_ADDR: {
+        "name": "A_2312_3.3年均衡底仓",
+        "tri_weight": 0.30,
+        "dual_weight": 0.33,
+        "init_equity": 693337.0
+    },
     B_ADDR: {
         "name": "B_7f1e_宏观空头对冲",
-        "tri_weight": 0.40,
-        "dual_weight": 0.50,
+        "tri_weight": 0.25,
+        "dual_weight": 0.34,
         "init_equity": 836678.0
     },
-    E_ADDR: {
-        "name": "E_7_美股指数爆发核",
-        "tri_weight": 0.40,
-        "dual_weight": 0.50,
-        "init_equity": 74736.0
-    },
     C_ADDR: {
-        "name": "C_15_震荡常青减震器",
+        "name": "C_15_常青震荡减震",
+        "tri_weight": 0.25,
+        "dual_weight": 0.33,
+        "init_equity": 122137.0
+    },
+    E_ADDR: {
+        "name": "E_7_美股跨界特种",
         "tri_weight": 0.20,
         "dual_weight": 0.00,
-        "init_equity": 122137.0
+        "init_equity": 74736.0
     }
 }
 
-# 三档滞回自动切换阈值：<550单核(100% B_7f1e) -> >=550双核(50%B+50%E) -> >=850铁三角(40%B+40%E+20%C)
-ENTER_DUAL_EQUITY = 550.0
+# 三档滞回自动切换阈值：<500单核(100% A) -> 500~1200三核(33%A+34%B+33%C) -> >=1200全开4核(30%A+25%B+25%C+20%E)
+ENTER_DUAL_EQUITY = 500.0
 EXIT_DUAL_EQUITY  = 450.0
-ENTER_TRI_EQUITY  = 850.0
-EXIT_TRI_EQUITY   = 750.0
-ENTER_MULTI_EQUITY = ENTER_TRI_EQUITY
-EXIT_MULTI_EQUITY  = EXIT_TRI_EQUITY
+ENTER_TRI_EQUITY  = 1200.0
+EXIT_TRI_EQUITY   = 1000.0
+ENTER_MULTI_EQUITY = 1200.0
+EXIT_MULTI_EQUITY  = 1000.0
 
 # 风控与防发疯物理保险丝
 MAX_ORDER_LEVERAGE = 10      # 单币种最大杠杆（自动兼容全仓与逐仓）

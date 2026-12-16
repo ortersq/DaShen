@@ -5,10 +5,11 @@ import { LeaderHistoryView } from './components/LeaderHistoryView';
 import { LeadersDetailView } from './components/LeadersDetailView';
 import { LogsView } from './components/LogsView';
 import { OverviewView } from './components/OverviewView';
+import { PerformanceCurvesView } from './components/PerformanceCurvesView';
 import { WalletConfigModal } from './components/WalletConfigModal';
 import type { AuthStatus, ConsoleStatus } from './types/console';
 
-type ActiveTab = 'overview' | 'leaders' | 'history' | 'logs';
+type ActiveTab = 'overview' | 'leaders' | 'curves' | 'history' | 'logs';
 
 export default function App() {
   const [authStatus, setAuthStatus] = useState<AuthStatus | null>(null);
@@ -148,6 +149,7 @@ export default function App() {
   const navItems: { id: ActiveTab; label: string }[] = [
     { id: 'overview', label: '总览控制台' },
     { id: 'leaders', label: '大神实时仓位' },
+    { id: 'curves', label: '大神1年收益与合成曲线' },
     { id: 'history', label: '大神30天操作日志' },
     { id: 'logs', label: '运行日志' },
   ];
@@ -255,9 +257,12 @@ export default function App() {
             onToggleGlobalPause={() => void handleToggleGlobalPause()}
             onEmergencyCloseAll={() => setConfirmCloseOpen(true)}
             onStatusUpdated={(next) => setStatus(next)}
+            onOpenCurvesTab={() => setActiveTab('curves')}
           />
         ) : activeTab === 'leaders' ? (
           <LeadersDetailView leaders={status.leaders} />
+        ) : activeTab === 'curves' ? (
+          <PerformanceCurvesView token={token} status={status} />
         ) : activeTab === 'history' ? (
           <LeaderHistoryView token={token} />
         ) : (
